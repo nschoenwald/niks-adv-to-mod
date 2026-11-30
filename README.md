@@ -1,5 +1,8 @@
 # Nik's Adventure to Module
 
+[![Latest Downloads](https://img.shields.io/github/downloads/nschoenwald/niks-adv-to-mod/latest/module.zip?label=latest%20downloads)](https://github.com/nschoenwald/niks-adv-to-mod/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/nschoenwald/niks-adv-to-mod/module.zip?label=total%20downloads)](https://github.com/nschoenwald/niks-adv-to-mod/releases)
+
 Turn an adventure into a stand-alone module that you can share with other GMs or publish online. The module comes as
 a ZIP with the adventure and every file it uses: maps, tokens, portraits, handouts, sounds. Paths in the adventure are
 updated to point into the new module, so it works on any Foundry server.
