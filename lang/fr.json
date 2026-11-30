@@ -1,0 +1,174 @@
+{
+  "NATM": {
+    "ContextMenu": "Exporter en module",
+    "App": {
+      "Title": "Adventure to Module",
+      "TitleFor": "Exporter en module : {name}",
+      "Export": "Exporter le ZIP",
+      "Loading": "Chargement de l'aventure…",
+      "Scanning": "Analyse des documents : {done} sur {total}",
+      "Packing": "Intégration des entrées liées : {done} compendiums sur {total}",
+      "Summary": "{assets} fichiers utilisés, {copied} seront copiés ({size}). {issues} liens cassés.",
+      "Cancel": "Annuler l'export"
+    },
+    "Tabs": {
+      "details": "Module",
+      "assets": "Fichiers",
+      "links": "Dépendances et liens"
+    },
+    "Details": {
+      "Intro": "L'aventure et les fichiers qu'elle utilise sont regroupés dans le ZIP d'un module. Les autres MJ l'installent comme n'importe quel module et importent l'aventure depuis son compendium.",
+      "Id": {
+        "Label": "ID du module",
+        "Hint": "Lettres minuscules, chiffres, tirets et tirets bas. Il devient le nom du dossier et doit être unique sur les serveurs où le module est installé."
+      },
+      "Title": {
+        "Label": "Titre",
+        "Hint": "Affiché dans la liste des modules. Le compendium porte le même nom."
+      },
+      "Version": {
+        "Label": "Version"
+      },
+      "Author": {
+        "Label": "Auteur"
+      },
+      "Url": {
+        "Label": "URL du projet",
+        "Hint": "Facultatif. Un site web ou un dépôt pour le module."
+      },
+      "Description": {
+        "Label": "Description"
+      },
+      "License": "Ne partagez que les fichiers que vous avez le droit de partager. Les cartes, tokens et illustrations d'autres modules ou de packs achetés ne peuvent généralement pas être redistribués : laissez-les de côté et indiquez plutôt le module comme dépendance."
+    },
+    "Assets": {
+      "Checking": "Vérification des fichiers : {done} sur {total}",
+      "None": "Cette aventure n'utilise aucun fichier.",
+      "CopyAll": "Tout copier",
+      "CopyNone": "Ne rien copier",
+      "Copy": "Copier dans le module",
+      "Uses": "{count}×",
+      "More": "et {count} de plus",
+      "WildcardFiles": "Joker : {count} fichiers",
+      "WildcardUnknown": "Joker : recherche impossible"
+    },
+    "Kinds": {
+      "world": {
+        "Label": "Fichiers du monde",
+        "Hint": "Fichiers du dossier de ce monde. Copiés dans le module."
+      },
+      "data": {
+        "Label": "Fichiers des données utilisateur",
+        "Hint": "Fichiers de votre dossier de données utilisateur. Copiés dans le module."
+      },
+      "storage": {
+        "Label": "Stockage en ligne",
+        "Hint": "Fichiers sur votre stockage S3 ou Forge. Copiés dans le module, si le stockage autorise le téléchargement."
+      },
+      "module": {
+        "Label": "Fichiers d'autres modules",
+        "Hint": "Non copiés par défaut : ces modules deviennent des dépendances. Ne copiez que les fichiers que vous avez le droit de partager."
+      },
+      "external": {
+        "Label": "Liens web",
+        "Hint": "Fichiers sur d'autres sites web. Conservés comme liens par défaut. La copie ne fonctionne que si le site web l'autorise."
+      },
+      "core": {
+        "Label": "Fichiers de Foundry",
+        "Hint": "Fournis avec Foundry VTT. Tous les serveurs les ont."
+      },
+      "system": {
+        "Label": "Fichiers du système de jeu",
+        "Hint": "Fournis avec le système de jeu, dont le module a besoin."
+      }
+    },
+    "Status": {
+      "pending": "Vérification…",
+      "ok": "Trouvé",
+      "missing": "Introuvable : le chemin reste inchangé",
+      "unchecked": "Vérification impossible"
+    },
+    "PackIn": {
+      "Label": "Contenu lié",
+      "Hint": "L'aventure contient des liens vers ces documents et entrées de compendium. Cochez une source pour intégrer ses entrées liées à l'aventure : elles sont importées avec elle, les liens pointent vers les copies importées et la source n'est plus nécessaire pour elles. Les entrées vers lesquelles pointent ces entrées dans les sources cochées sont aussi intégrées, quelle que soit la profondeur des liens. Les documents et compendiums du monde sont cochés par défaut. N'intégrez que du contenu que vous avez le droit de partager.",
+      "Toggle": "Intégrer les entrées liées à l'aventure",
+      "World": "Monde",
+      "Unavailable": "Indisponible",
+      "NotAvailable": "Ce compendium n'est pas disponible dans ce monde.",
+      "NotPackable": "Les entrées de ce type ne peuvent pas faire partie d'une aventure.",
+      "SystemPack": "Fourni avec le système de jeu (par exemple le contenu SRD). Jamais intégré : tous les MJ qui utilisent le module l'ont, ces liens continuent donc de fonctionner.",
+      "Packed": "{count} entrées intégrées.",
+      "Missing": "{count} entrées liées sont introuvables.",
+      "Linked": "{count} liées",
+      "Limited": "L'intégration s'est arrêtée à {max} entrées. Certains liens pointent encore vers les compendiums.",
+      "WorldDocuments": "Documents de ce monde",
+      "WorldFolder": "Documents liés"
+    },
+    "Dependencies": {
+      "Label": "Dépendances du module",
+      "Hint": "Les modules dont l'aventure utilise des fichiers ou du contenu de compendium sont requis par défaut. Les modules qui ont seulement stocké des données sur ses documents sont recommandés. Un module dont l'aventure n'a besoin que pour ses fichiers n'est plus listé une fois qu'ils sont tous copiés. Ce que vous choisissez ici à la main est conservé.",
+      "None": "L'aventure n'a besoin d'aucun autre module.",
+      "NotInstalled": "Non installé sur ce serveur",
+      "Inactive": "Installé, mais pas actif dans ce monde. Activez-le pour vérifier et intégrer ses liens de compendium.",
+      "AllCopied": "tous les fichiers sont copiés dans le module",
+      "Reasons": {
+        "assets": "fichiers",
+        "compendium": "liens de compendium",
+        "flags": "données de module"
+      },
+      "Levels": {
+        "requires": "Requis",
+        "recommends": "Recommandé",
+        "none": "Non listé"
+      }
+    },
+    "Issues": {
+      "Label": "Liens qui seront cassés",
+      "None": "Aucun lien cassé trouvé.",
+      "missingDocument": {
+        "Label": "Documents absents de l'aventure",
+        "Hint": "Des liens, tokens ou notes pointent vers des documents du monde qui ne font pas partie de l'aventure. Ajoutez-les à l'aventure pour que les liens continuent de fonctionner."
+      },
+      "worldPack": {
+        "Label": "Compendiums du monde",
+        "Hint": "Liens vers des compendiums de ce monde. Les autres MJ ne les ont pas."
+      },
+      "sourcePack": {
+        "Label": "Le compendium de l'aventure elle-même",
+        "Hint": "Liens vers le compendium dans lequel l'aventure est stockée. Le nouveau module a son propre compendium, ces liens seront donc cassés."
+      },
+      "unknownPack": {
+        "Label": "Compendiums inconnus",
+        "Hint": "Liens vers des compendiums qui ne sont pas disponibles dans ce monde."
+      }
+    },
+    "Export": {
+      "Started": "Empaquetage de l'aventure…",
+      "Progress": "Empaquetage des fichiers : {done} sur {total}",
+      "Finished": "Aventure empaquetée.",
+      "Cancelled": "Exportation annulé."
+    },
+    "Result": {
+      "Title": "Module exporté",
+      "Done": "<strong>{id}</strong> a été enregistré avec {files} fichiers ({size}).",
+      "Downloaded": "Votre navigateur enregistre le ZIP dans son dossier de téléchargements.",
+      "Failures": "{count} fichiers n'ont pas pu être téléchargés. Leurs chemins sont restés inchangés :",
+      "Install": "Pour l'installer, extraire le ZIP dans le dossier modules d'un dossier de données utilisateur de Foundry, activer le module et importer l'aventure depuis son compendium. Le README du ZIP l'explique aussi aux MJ avec qui vous le partagez.",
+      "Ok": "OK"
+    },
+    "Errors": {
+      "GMOnly": "Seul un MJ peut exporter des aventures.",
+      "NoAdventure": "Aucune aventure trouvée.",
+      "InvalidId": "L'ID du module ne peut contenir que des lettres minuscules, des chiffres, des traits d'union et des traits de soulignement, et doit commencer par une lettre ou un chiffre.",
+      "NoTitle": "Saisissez un titre.",
+      "NoVersion": "Saisissez une version.",
+      "ReservedId": "Cet ID de module est déjà utilisé par le système de jeu ou par Adventure to Module.",
+      "LoadFailed": "Impossible de charger l'aventure : {error}"
+    },
+    "Warnings": {
+      "IdInstalled": "Un module avec l'ID « {id} » est installé ici. Installer le ZIP sur ce serveur le remplacera.",
+      "LargeTitle": "Export volumineux",
+      "LargeInMemory": "Les fichiers à copier représentent environ {size}. Ce navigateur ne peut pas enregistrer directement sur le disque : il garde tout le ZIP en mémoire jusqu'au début du téléchargement, ce qui peut faire planter l'onglet. Chrome, Edge et l'application Foundry enregistrent directement. Exporter quand même ?"
+    }
+  }
+}

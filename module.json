@@ -7,7 +7,7 @@
   "download": "https://github.com/nschoenwald/niks-adv-to-mod/releases/latest/download/module.zip",
   "bugs": "https://github.com/nschoenwald/niks-adv-to-mod/issues",
   "changelog": "https://github.com/nschoenwald/niks-adv-to-mod/blob/main/CHANGELOG.md",
-  "version": "14.1.0",
+  "version": "14.2.0",
   "compatibility": {
     "minimum": "14",
     "verified": "14",
@@ -34,6 +34,11 @@
       "lang": "de",
       "name": "Deutsch",
       "path": "lang/de.json"
+    },
+    {
+      "lang": "fr",
+      "name": "Français",
+      "path": "lang/fr.json"
     }
   ],
   "packs": [],

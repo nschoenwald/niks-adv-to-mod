@@ -135,6 +135,10 @@ The API is at `game.modules.get("niks-adv-to-mod").api` and `globalThis.NiksAdve
   description, dependencies: [{id, level}]}` with `level` `requires`, `recommends` or `none`.
 - `openSink(filename)`: a save target for `exportModule` (asks where to save; call it from a click handler).
 
+## Languages
+
+🇬🇧 English · 🇩🇪 Deutsch · 🇫🇷 Français (thanks Kameleau)
+
 ## License
 
 MIT

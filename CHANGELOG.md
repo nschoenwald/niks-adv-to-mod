@@ -2,6 +2,10 @@
 
 All notable changes to Nik's Adventure to Module are documented in this file.
 
+## [14.2.0] - 2026-11-30
+### Added
+- **French translation**: The module is now available in French, reviewed by Kameleau. Thank you!
+
 ## [14.1.0] - 2026-11-07
 ### Added
 - **Packing in world documents**: Actors, journals, playlists and other documents of your world that the adventure links to, but that you didn't put into the adventure, are packed in automatically. This includes token actors and scene journals and playlists. Their links keep working for other GMs. You can turn this off in the Dependencies & Links tab.
