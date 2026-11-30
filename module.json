@@ -7,10 +7,10 @@
   "download": "https://github.com/nschoenwald/niks-adv-to-mod/releases/latest/download/module.zip",
   "bugs": "https://github.com/nschoenwald/niks-adv-to-mod/issues",
   "changelog": "https://github.com/nschoenwald/niks-adv-to-mod/blob/main/CHANGELOG.md",
-  "version": "14.2.0",
+  "version": "14.2.1",
   "compatibility": {
     "minimum": "14",
-    "verified": "14",
+    "verified": "14.371",
     "maximum": "14"
   },
   "authors": [

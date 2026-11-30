@@ -2,6 +2,10 @@
 
 All notable changes to Nik's Adventure to Module are documented in this file.
 
+## [14.2.1] - 2026-11-30
+### Changed
+- **Foundry 14.371**: Verified with Foundry 14.371. Nothing else changes.
+
 ## [14.2.0] - 2026-11-30
 ### Added
 - **French translation**: The module is now available in French, reviewed by Kameleau. Thank you!
