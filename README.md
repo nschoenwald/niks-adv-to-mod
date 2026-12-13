@@ -10,6 +10,14 @@ updated to point into the new module, so it works on any Foundry server.
 - Foundry VTT 14
 - System-agnostic: works with any game system that supports adventures.
 
+## Installation
+
+This module isn't in Foundry's package browser. To install it, open **Add-on Modules** on Foundry's setup screen, click **Install Module**, paste this URL into **Manifest URL** and click **Install**:
+
+```
+https://github.com/nschoenwald/niks-adv-to-mod/releases/latest/download/module.json
+```
+
 ## How to use it
 
 1. Put your content into an **Adventure** in a compendium. Foundry has a built-in tool for this: create a compendium of
