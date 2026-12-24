@@ -1,11 +1,11 @@
-import { PROVENANCE_KEYS } from "./constants.js";
+import { createPauser, documentsOf, factsOf } from "./scan.js";
 
 /**
  * Packing linked compendium entries into the adventure.
  *
- * Entries the adventure links to in the chosen compendiums are added to the adventure as documents of their own, and
- * the links are changed from `Compendium.<pack>.<Type>.<id>` to `<Type>.<id>`. Adventure imports keep document ids
- * (`Adventure#importContent` uses `keepId: true`), so the changed links point to the imported copies.
+ * Entries the adventure links to in the chosen compendiums are added to the adventure as documents of their own. On
+ * export, the links are changed from `Compendium.<pack>.<Type>.<id>` to `<Type>.<id>`. Adventure imports keep document
+ * ids (`Adventure#importContent` uses `keepId: true`), so the changed links point to the imported copies.
  *
  * Documents of this world that the adventure links to but doesn't contain can be added too. Their links need no
  * change: world documents keep their ids.
@@ -21,37 +21,20 @@ export const MAX_ENTRIES = 5000;
 /** Entries loaded per request. */
 const BATCH = 100;
 
-/** `Compendium.<package>.<pack>.<Type>.<id>` or the old form without the type. */
-const COMPENDIUM_UUID = /Compendium\.([\w-]+)\.([\w-]+)\.(?:([A-Z]\w*)\.)?([a-zA-Z0-9]{16})(?![a-zA-Z0-9])/g;
-
-/** Old enricher syntax `@Compendium[<package>.<pack>.<id>]`. */
-const LEGACY_LINK = /@Compendium\[([\w-]+)\.([\w-]+)\.([a-zA-Z0-9]{16})\]/g;
-
 /** Key for world documents in the maps of linked ids. Their ids are stored as `<Type>.<id>`. */
 export const WORLD = "@world";
+
+/**
+ * Folders from their compendium that packed-in entries keep. Foundry allows 4 levels, and refuses to import more; one is
+ * the folder all entries of a compendium are in. Entries further down go into the last folder allowed.
+ */
+const MAX_FOLDERS = 3;
 
 /** Data options as core's adventure exporter uses them: keep ids, folders and flags; clear ownership and state. */
 const DATA_OPTIONS = {
   clearSort: false, clearFolder: false, clearFlags: false, clearSource: false, clearOwnership: true, clearState: true,
   keepId: true
 };
-
-let worldPatterns;
-
-/**
- * Patterns for links to world documents: `<Type>.<id>` not preceded by a dot (that would be a compendium or embedded
- * link), and the old `@<Type>[<id>]` syntax.
- * @returns {{uuid: RegExp, legacy: RegExp}}
- */
-function getWorldPatterns() {
-  if ( worldPatterns ) return worldPatterns;
-  const types = contentTypes().join("|");
-  worldPatterns = {
-    uuid: new RegExp(`(?<![\\w.])(${types})\\.([a-zA-Z0-9]{16})(?![a-zA-Z0-9])`, "g"),
-    legacy: new RegExp(`@(${types})\\[([a-zA-Z0-9]{16})\\]`, "g")
-  };
-  return worldPatterns;
-}
 
 /**
  * Document types an adventure can hold, except folders.
@@ -79,233 +62,226 @@ export function canPackIn(pack) {
 /* -------------------------------------------- */
 
 /**
- * Apply a function to every string in a value, except under provenance keys (`_stats`, `compendiumSource`…).
- * Returns a new value; the input is not changed.
- * @param {any} value
- * @param {function(string): string} fn
- * @returns {any}
+ * An id that is the same on every export. The folders of packed-in entries need one: with a random id, importing an
+ * updated module would create the folders again.
+ * @param {string} text
+ * @returns {string}  16 letters and digits
  */
-function mapStrings(value, fn) {
-  if ( typeof value === "string" ) return fn(value);
-  if ( Array.isArray(value) ) return value.map(v => mapStrings(v, fn));
-  if ( value && (typeof value === "object") ) {
-    const out = {};
-    for ( const [k, v] of Object.entries(value) ) out[k] = PROVENANCE_KEYS.has(k) ? v : mapStrings(v, fn);
-    return out;
-  }
-  return value;
-}
-
-/**
- * Collect the entries a value links to, in the chosen compendiums and (optionally) in the world.
- * @param {any} value
- * @param {Set<string>} selected  Compendium collection ids
- * @param {boolean} world         Also collect links to world documents, under the key WORLD
- * @param {Map<string, Set<string>>} [found]
- * @returns {Map<string, Set<string>>}  Ids by compendium; `<Type>.<id>` under WORLD
- */
-function collectLinks(value, selected, world, found = new Map()) {
-  const add = (collection, id) => {
-    if ( !found.has(collection) ) found.set(collection, new Set());
-    found.get(collection).add(id);
-  };
-  const patterns = world ? getWorldPatterns() : null;
-  mapStrings(value, str => {
-    if ( str.length < 20 ) return str;
-    if ( str.includes("Compendium") ) {
-      for ( const [, pkg, pack, , id] of str.matchAll(COMPENDIUM_UUID) ) {
-        if ( selected.has(`${pkg}.${pack}`) ) add(`${pkg}.${pack}`, id);
-      }
-      for ( const [, pkg, pack, id] of str.matchAll(LEGACY_LINK) ) {
-        if ( selected.has(`${pkg}.${pack}`) ) add(`${pkg}.${pack}`, id);
-      }
+export function stableId(text) {
+  const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let id = "";
+  for ( let part = 0; part < 4; part++ ) {
+    let hash = 0x811C9DC5; // FNV-1a
+    for ( const c of `${part}|${text}` ) hash = Math.imul(hash ^ c.codePointAt(0), 0x01000193) >>> 0;
+    for ( let i = 0; i < 4; i++ ) {
+      id += chars[hash % 62];
+      hash = Math.floor(hash / 62);
     }
-    if ( patterns ) {
-      for ( const [, type, id] of str.matchAll(patterns.uuid) ) add(WORLD, `${type}.${id}`);
-      for ( const [, type, id] of str.matchAll(patterns.legacy) ) add(WORLD, `${type}.${id}`);
-    }
-    return str;
-  });
-  return found;
-}
-
-/**
- * Scene fields that store a bare world document id.
- * @param {object[]} scenes  Scene source data
- * @param {Map<string, Set<string>>} found
- */
-function collectSceneIds(scenes, found) {
-  const add = (type, id) => {
-    if ( !id ) return;
-    if ( !found.has(WORLD) ) found.set(WORLD, new Set());
-    found.get(WORLD).add(`${type}.${id}`);
-  };
-  for ( const scene of scenes ) {
-    add("JournalEntry", scene.journal);
-    add("Playlist", scene.playlist);
-    for ( const token of scene.tokens ?? [] ) add("Actor", token.actorId);
-    for ( const note of scene.notes ?? [] ) add("JournalEntry", note.entryId);
   }
+  return id;
 }
 
 /* -------------------------------------------- */
 
 /**
+ * @typedef {object} PackedEntry
+ * @property {string} key        `<collection>.<id>`, or `@world.<Type>.<id>`: what `exclude` takes
+ * @property {string} type       Document type
+ * @property {string} name
+ * @property {boolean} excluded  Linked, but left out as asked
+ */
+
+/**
+ * @typedef {object} PackInStats
+ * @property {number} packed          Entries added
+ * @property {number} missing         Linked ids that were not found
+ * @property {PackedEntry[]} entries  What was added or left out
+ */
+
+/**
  * @typedef {object} PackInResult
- * @property {object} source                           Adventure source with the entries added and links changed
- * @property {Map<string, {packed: number, missing: number}>} stats  Per compendium (WORLD for the world): entries
- *   added, ids not found
- * @property {number} depth                            Rounds of links followed
- * @property {boolean} limited                         Stopped at MAX_ENTRIES; some links were not followed
+ * @property {object} source                    Adventure source with the entries added. Its links are not changed yet
+ * @property {Map<string, string>} links        Links to change: `<collection>.<id>` → UUID in the adventure. Pass it to
+ *   `new AdventureScan(source, {links})`; the export then changes them
+ * @property {Map<string, PackInStats>} stats   Per compendium (WORLD for the world)
+ * @property {number} depth                     Rounds of links followed
+ * @property {boolean} limited                  Stopped at MAX_ENTRIES; some links were not followed
  */
 
 /**
  * Add the linked entries of the chosen compendiums, and optionally the linked world documents, to the adventure.
- * @param {object} baseSource           Adventure source; not changed
+ * @param {object} baseSource           Adventure source; not changed. Its documents are shared with the result
  * @param {Set<string>} selected        Compendium collection ids to pack in
  * @param {object} [options]
  * @param {boolean} [options.world=false]      Also add world documents the adventure links to
  * @param {string} [options.worldFolder]       Folder name for added world documents
+ * @param {Set<string>} [options.exclude]      Keys of entries to leave out (see PackedEntry). Their links aren't followed
  * @param {function(number, number): void} [options.onProgress]  Sources done, total
+ * @param {AbortSignal} [options.signal]
  * @returns {Promise<PackInResult>}
  */
-export async function packInLinks(baseSource, selected, { world = false, worldFolder = "", onProgress } = {}) {
-  const source = foundry.utils.deepClone(baseSource);
+export async function packInLinks(baseSource, selected,
+  { world = false, worldFolder = "", exclude = new Set(), onProgress, signal } = {}) {
+  const source = { ...baseSource };
   const fields = {};
   const ids = {};
   for ( const [field, cls] of Object.entries(CONFIG.Adventure.documentClass.contentFields) ) {
     fields[cls.documentName] = field;
-    source[field] ??= [];
+    source[field] = [...(source[field] ?? [])];
     ids[cls.documentName] = new Set(source[field].map(d => d._id));
   }
+  const packable = new Set(contentTypes());
+  const packs = new Map([...selected].map(c => [c, game.packs.get(c)]).filter(([, pack]) => canPackIn(pack)));
   const stats = new Map();
-  const folders = new Map();
+  const linked = new Map(); // Every link into the chosen compendiums: `<collection>.<id>` → link
   const tried = new Set();
-
-  /** One folder per compendium (and per type for world documents), so added entries are easy to find. */
-  const folderFor = (key, name, type) => {
-    if ( folders.has(key) ) return folders.get(key);
-    const folder = {
-      _id: foundry.utils.randomID(), name, type, folder: null,
-      sorting: "a", sort: 0, color: null, description: "", flags: {}
-    };
-    source.folders.push(folder);
-    ids.Folder?.add(folder._id);
-    folders.set(key, folder._id);
-    return folder._id;
-  };
-
-  /**
-   * Add one document's data to the adventure.
-   * @param {string} type
-   * @param {object} data
-   * @param {object[]} added
-   */
-  const addData = (type, data, added) => {
-    source[fields[type]].push(data);
-    ids[type].add(data._id);
-    added.push({ type, data });
-  };
-
-  /**
-   * Respect the entry limit.
-   * @param {string[]} todo
-   * @returns {string[]}
-   */
-  const limit = todo => {
-    if ( count + todo.length > MAX_ENTRIES ) {
-      todo = todo.slice(0, Math.max(0, MAX_ENTRIES - count));
-      limited = true;
-    }
-    count += todo.length;
-    return todo;
-  };
-
-  let queue = collectLinks(source, selected, world);
-  if ( world ) collectSceneIds(source.scenes ?? [], queue);
+  const pause = createPauser();
   let done = 0;
   let total = 0;
   let count = 0;
   let depth = 0;
   let limited = false;
+
+  const addFolder = (key, data) => {
+    const _id = stableId(`${baseSource._id}|${key}`);
+    if ( !ids.Folder.has(_id) ) {
+      source.folders.push({ folder: null, sorting: "a", sort: 0, color: null, description: "", ...data, _id, flags: {} });
+      ids.Folder.add(_id);
+    }
+    return _id;
+  };
+
+  /**
+   * One folder per compendium (and per type for world documents), so added entries are easy to find. In it, entries keep
+   * the folders they are in.
+   * @param {string} key
+   * @param {string} name
+   * @param {string} type
+   * @param {Document} document
+   * @param {Collection<string, Folder>} [folders]  Where the folders of the document are
+   * @returns {string}
+   */
+  const folderFor = (key, name, type, document, folders) => {
+    const path = [];
+    for ( let id = document._source?.folder; id; ) {
+      const folder = folders?.get(id);
+      if ( !folder || path.includes(folder) ) break;
+      path.unshift(folder);
+      id = folder._source.folder;
+    }
+    let parent = addFolder(key, { name, type });
+    for ( const { id, _source: { name, sorting = "a", sort = 0, color = null, description = "" } } of path.slice(0, MAX_FOLDERS) ) {
+      parent = addFolder(`${key}|${id}`, { name, type, folder: parent, sorting, sort, color, description });
+    }
+    return parent;
+  };
+
+  const statFor = collection => {
+    if ( !stats.has(collection) ) stats.set(collection, { packed: 0, missing: 0, entries: [] });
+    return stats.get(collection);
+  };
+
+  /**
+   * The new links of some documents, by where they lead.
+   * @param {{documentName: string, data: object}[]} documents
+   * @returns {Promise<Map<string, {key: string, type: string, id: string}[]>>}
+   */
+  const collect = async documents => {
+    const queue = new Map();
+    for ( const { documentName, data } of documents ) {
+      for ( const { collection, type: linkType, id } of factsOf(data, documentName).links.values() ) {
+        const type = collection ? packs.get(collection)?.documentName : linkType;
+        if ( collection ? (!type || (linkType && (linkType !== type))) : (!world || !packable.has(type)) ) continue;
+        const key = collection ? `${collection}.${id}` : `${WORLD}.${type}.${id}`;
+        if ( collection ) linked.set(key, `${type}.${id}`);
+        if ( tried.has(key) || ids[type].has(id) ) continue;
+        tried.add(key);
+        const from = collection ?? WORLD;
+        if ( !queue.has(from) ) queue.set(from, []);
+        queue.get(from).push({ key, type, id });
+      }
+      await pause();
+      signal?.throwIfAborted();
+    }
+    return queue;
+  };
+
+  /**
+   * Leave out what the GM doesn't want, and respect the entry limit.
+   * @param {{key: string, type: string, id: string}[]} todo
+   * @param {PackInStats} stat
+   * @param {function(object): string|undefined} nameOf
+   */
+  const select = (todo, stat, nameOf) => {
+    const rest = [];
+    for ( const item of todo ) {
+      if ( !exclude.has(item.key) ) rest.push(item);
+      else stat.entries.push({ key: item.key, type: item.type, name: nameOf(item) ?? item.id, excluded: true });
+    }
+    if ( count + rest.length > MAX_ENTRIES ) {
+      rest.length = Math.max(0, MAX_ENTRIES - count);
+      limited = true;
+    }
+    count += rest.length;
+    return rest;
+  };
+
+  let queue = await collect(documentsOf(source));
   while ( queue.size && !limited ) {
     depth++;
     const added = [];
     total += queue.size;
-    for ( const [collection, linked] of queue ) {
+    const add = (stat, { key, type, id }, document, folder) => {
+      if ( ids[type].has(id) ) return; // The same id from two sources
+      const data = document.toCompendium(null, DATA_OPTIONS);
+      data.folder = folder;
+      if ( document.pack ) data._stats = { ...data._stats, compendiumSource: document.uuid };
+      source[fields[type]].push(data);
+      ids[type].add(id);
+      added.push({ documentName: type, data });
+      stat.packed++;
+      stat.entries.push({ key, type, name: document.name, excluded: false });
+    };
+    for ( const [collection, items] of queue ) {
+      const stat = statFor(collection);
       if ( collection === WORLD ) {
-        const stat = stats.get(WORLD) ?? { packed: 0, missing: 0 };
-        stats.set(WORLD, stat);
-        const todo = limit([...linked].filter(key => {
-          const [type, id] = key.split(".");
-          return ids[type] && !ids[type].has(id) && !tried.has(`${WORLD}.${key}`);
-        }));
-        for ( const key of todo ) {
-          tried.add(`${WORLD}.${key}`);
-          const [type, id] = key.split(".");
-          const document = game.collections.get(type)?.get(id);
-          if ( !document ) {
-            stat.missing++;
-            continue;
+        const get = ({ type, id }) => game.collections.get(type)?.get(id);
+        for ( const item of select(items, stat, item => get(item)?.name) ) {
+          const document = get(item);
+          if ( document ) {
+            add(stat, item, document,
+              folderFor(`${WORLD}.${item.type}`, worldFolder || game.world.title, item.type, document, game.folders));
           }
-          const data = document.toCompendium(null, DATA_OPTIONS);
-          data.folder = folderFor(`${WORLD}.${type}`, worldFolder || game.world.title, type);
-          addData(type, data, added);
-          stat.packed++;
+          else stat.missing++;
+          await pause();
         }
-        onProgress?.(++done, total);
-        continue;
       }
-      const pack = game.packs.get(collection);
-      if ( !canPackIn(pack) ) continue;
-      const type = pack.documentName;
-      const stat = stats.get(collection) ?? { packed: 0, missing: 0 };
-      stats.set(collection, stat);
-      const todo = limit([...linked].filter(id => !tried.has(`${collection}.${id}`) && !ids[type].has(id)));
-      for ( const id of todo ) tried.add(`${collection}.${id}`);
-      for ( let i = 0; i < todo.length; i += BATCH ) {
-        const batch = todo.slice(i, i + BATCH);
-        const documents = await pack.getDocuments({ _id__in: batch });
-        stat.missing += batch.length - documents.length;
-        for ( const document of documents ) {
-          const data = document.toCompendium(null, DATA_OPTIONS);
-          data.folder = folderFor(collection, pack.title, type);
-          data._stats = { ...data._stats, compendiumSource: document.uuid };
-          addData(type, data, added);
-          stat.packed++;
+      else {
+        const pack = packs.get(collection);
+        const todo = select(items, stat, item => pack.index?.get(item.id)?.name);
+        for ( let i = 0; i < todo.length; i += BATCH ) {
+          signal?.throwIfAborted();
+          const batch = todo.slice(i, i + BATCH);
+          const documents = new Map((await pack.getDocuments({ _id__in: batch.map(b => b.id) })).map(d => [d.id, d]));
+          for ( const item of batch ) {
+            const document = documents.get(item.id);
+            if ( document ) add(stat, item, document, folderFor(collection, pack.title, item.type, document,
+              pack.folders));
+            else stat.missing++;
+            await pause();
+          }
         }
       }
       onProgress?.(++done, total);
     }
-    queue = collectLinks(added.map(a => a.data), selected, world);
-    if ( world ) collectSceneIds(added.filter(a => a.type === "Scene").map(a => a.data), queue);
-    // Drop what is already there, so the loop ends when nothing new is linked.
-    for ( const [collection, linked] of queue ) {
-      for ( const key of linked ) {
-        const [type, id] = collection === WORLD ? key.split(".") : [game.packs.get(collection)?.documentName, key];
-        if ( ids[type]?.has(id) || tried.has(`${collection}.${key}`) ) linked.delete(key);
-      }
-      if ( !linked.size ) queue.delete(collection);
-    }
+    queue = await collect(added);
   }
 
-  // Change links whose target is now part of the adventure.
-  const resolve = (collection, type, id) => {
-    if ( !selected.has(collection) ) return null;
-    const pack = game.packs.get(collection);
-    if ( !canPackIn(pack) ) return null;
-    const docType = pack.documentName;
-    if ( !docType || (type && (type !== docType)) || !ids[docType]?.has(id) ) return null;
-    return `${docType}.${id}`;
-  };
-  const rewritten = mapStrings(source, str => {
-    if ( !str.includes("Compendium") ) return str;
-    return str
-      .replace(LEGACY_LINK, (m, pkg, pack, id) => {
-        const target = resolve(`${pkg}.${pack}`, null, id);
-        return target ? `@UUID[${target}]` : m;
-      })
-      .replace(COMPENDIUM_UUID, (m, pkg, pack, type, id) => resolve(`${pkg}.${pack}`, type, id) ?? m);
-  });
-  return { source: rewritten, stats, depth, limited };
+  // Links whose target is now part of the adventure
+  const links = new Map();
+  for ( const [key, uuid] of linked ) {
+    const [type, id] = uuid.split(".");
+    if ( ids[type].has(id) ) links.set(key, uuid);
+  }
+  return { source, links, stats, depth, limited };
 }

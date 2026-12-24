@@ -18,6 +18,8 @@
     },
     "Details": {
       "Intro": "Das Abenteuer und die Dateien, die es verwendet, werden in ein Modul-ZIP gepackt. Andere SL installieren es wie jedes Modul und importieren das Abenteuer aus seinem Kompendium.",
+      "Remembered": "Zuletzt als Version {version} am {date} exportiert. Die Angaben und die Auswahl von damals sind übernommen, mit der nächsten Versionsnummer.",
+      "Reset": "Zurücksetzen",
       "Id": {
         "Label": "Modul-ID",
         "Hint": "Kleinbuchstaben, Ziffern, Bindestriche und Unterstriche. Sie wird zum Ordnernamen und muss auf den Servern, auf denen das Modul installiert wird, eindeutig sein."
@@ -49,8 +51,10 @@
       "Copy": "Ins Modul kopieren",
       "Uses": "{count}×",
       "More": "und {count} weitere",
+      "Font": "Schriftart: {family}",
       "WildcardFiles": "Platzhalter: {count} Dateien",
-      "WildcardUnknown": "Platzhalter: nicht durchsuchbar"
+      "WildcardUnknown": "Platzhalter: nicht durchsuchbar",
+      "Companions": "Bringt {count} weitere Dateien mit"
     },
     "Kinds": {
       "world": {
@@ -92,6 +96,7 @@
       "Label": "Verknüpfte Inhalte",
       "Hint": "Das Abenteuer verknüpft diese Dokumente und Kompendiumeinträge. Hake eine Quelle an, um ihre verknüpften Einträge ins Abenteuer zu packen: Sie werden mit ihm importiert, die Verknüpfungen zeigen auf die importierten Kopien, und die Quelle wird dafür nicht mehr gebraucht. Einträge, die diese Einträge in angehakten Quellen verknüpfen, werden ebenfalls eingepackt, egal wie tief die Verknüpfungen gehen. Weltdokumente und Weltkompendien sind standardmäßig angehakt. Pack nur Inhalte ein, die du weitergeben darfst.",
       "Toggle": "Verknüpfte Einträge ins Abenteuer packen",
+      "Entries": "Auswählen, was eingepackt wird",
       "World": "Welt",
       "Unavailable": "Nicht verfügbar",
       "NotAvailable": "Dieses Kompendium ist in dieser Welt nicht verfügbar.",
@@ -106,7 +111,7 @@
     },
     "Dependencies": {
       "Label": "Modulabhängigkeiten",
-      "Hint": "Module, aus denen das Abenteuer Dateien oder Kompendiuminhalte verwendet, sind standardmäßig erforderlich. Module, die nur Daten an seinen Dokumenten gespeichert haben, werden empfohlen. Ein Modul, das das Abenteuer nur für seine Dateien braucht, wird nicht mehr aufgeführt, sobald du alle diese Dateien kopierst. Was du hier von Hand auswählst, bleibt erhalten.",
+      "Hint": "Module, aus denen das Abenteuer Dateien, Kompendiuminhalte oder Dokumenttypen verwendet, sind standardmäßig erforderlich. Module, die nur Daten an seinen Dokumenten gespeichert haben, werden empfohlen. Ein Modul, das das Abenteuer nur für seine Dateien braucht, wird nicht mehr aufgeführt, sobald du alle diese Dateien kopierst. Was du hier von Hand auswählst, bleibt erhalten.",
       "None": "Das Abenteuer braucht keine anderen Module.",
       "NotInstalled": "Auf diesem Server nicht installiert",
       "Inactive": "Installiert, aber in dieser Welt nicht aktiv. Aktiviere es, um seine Kompendium-Verknüpfungen zu prüfen und einzupacken.",
@@ -114,6 +119,7 @@
       "Reasons": {
         "assets": "Dateien",
         "compendium": "Kompendium-Verknüpfungen",
+        "types": "Dokumenttypen",
         "flags": "Moduldaten"
       },
       "Levels": {
@@ -146,13 +152,16 @@
       "Started": "Abenteuer wird gepackt…",
       "Progress": "Dateien werden gepackt: {done} von {total}",
       "Finished": "Abenteuer gepackt.",
-      "Cancelled": "Export abgebrochen."
+      "Cancelled": "Export abgebrochen.",
+      "CloseTitle": "Export abbrechen?",
+      "CloseConfirm": "Der Export läuft noch. Wenn du dieses Fenster schließt, wird er abgebrochen. Export abbrechen und schließen?"
     },
     "Result": {
       "Title": "Modul exportiert",
       "Done": "<strong>{id}</strong> wurde mit {files} Dateien ({size}) gespeichert.",
       "Downloaded": "Dein Browser speichert das ZIP in seinem Download-Ordner.",
       "Failures": "{count} Dateien konnten nicht heruntergeladen werden. Ihre Pfade wurden nicht geändert:",
+      "Required": "Das Abenteuer verwendet weiterhin Dateien dieser Module, weil das Kopieren fehlgeschlagen ist. Sie werden als erforderlich aufgeführt: {modules}",
       "Install": "Zum Installieren das ZIP in den Ordner „modules“ eines Foundry-Benutzerdatenordners entpacken, das Modul aktivieren und das Abenteuer aus seinem Kompendium importieren. Die README im ZIP erklärt das auch den SL, mit denen du es teilst.",
       "Ok": "OK"
     },

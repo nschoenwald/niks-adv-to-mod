@@ -1,6 +1,8 @@
 import { ASSET_KINDS, MODULE_ID, SETTINGS } from "../constants.js";
-import AdventureScan from "../scan.js";
+import AdventureScan, { displayPath } from "../scan.js";
 import { exportModule, planAssets } from "../export.js";
+import { nextVersion, recall, remember } from "../memory.js";
+import { isRemote } from "../parser.js";
 import { openSink } from "../zip.js";
 import { MAX_ENTRIES, WORLD, canPackIn, packInLinks } from "../link-pack.js";
 
@@ -27,6 +29,7 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
   constructor({ adventure, ...options } = {}) {
     super({ id: PackerApp.appId(adventure), ...options });
     this.adventure = { ...adventure };
+    this.#restore(recall(this.adventure));
     this.#load();
   }
 
@@ -58,7 +61,8 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
     },
     actions: {
       toggleGroup: PackerApp.#onToggleGroup,
-      cancelExport: PackerApp.#onCancelExport
+      cancelExport: PackerApp.#onCancelExport,
+      reset: PackerApp.#onReset
     }
   };
 
@@ -110,14 +114,26 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
   /** An export is running. */
   #exporting = false;
 
+  /** The question whether to cancel the export and close is open. */
+  #confirmingClose = false;
+
   /** @type {AbortController|null} Cancels the running export. */
   #abort = null;
 
   /** @type {Map<string, string>} Dependency level chosen per module. */
   #levels = new Map();
 
-  /** @type {Set<string>} Modules whose dependency level the GM chose by hand. Those are never changed automatically. */
-  #manualLevels = new Set();
+  /** @type {Map<string, string>} Dependency levels the GM chose by hand. Those are never changed automatically. */
+  #manualLevels = new Map();
+
+  /** @type {Map<string, boolean>} Files the GM wants to copy or not, where that isn't the default. By path. */
+  #fileChoices = new Map();
+
+  /** @type {import("../memory.js").RememberedExport|null} The last export of this adventure. */
+  #saved = null;
+
+  /** Ends loading and checking when the window closes. */
+  #lifetime = new AbortController();
 
   /** The adventure as loaded, and its scan. Packing in linked entries starts from these each time. */
   #baseSource = null;
@@ -129,34 +145,84 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
   /** Add linked world documents that are not part of the adventure. On by default: it is the GM's own content. */
   #packWorld = true;
 
+  /** @type {Set<string>} Linked entries the GM doesn't want in the module (keys of PackedEntry). */
+  #exclude = new Set();
+
   /** @type {import("../link-pack.js").PackInResult|null} */
   #packResult = null;
+
+  /* -------------------------------------------- */
+
+  /**
+   * Start from the choices of an earlier export, or from the defaults.
+   * @param {import("../memory.js").RememberedExport|null} saved
+   */
+  #restore(saved) {
+    this.#saved = saved;
+    this.#fileChoices.clear(); // The scans hold on to this map
+    for ( const [key, include] of saved?.files ?? [] ) this.#fileChoices.set(key, include);
+    this.#manualLevels = new Map(saved?.levels);
+    this.#exclude = new Set(saved?.exclude);
+    const packIn = new Map(saved?.packIn);
+    this.#packWorld = packIn.get(WORLD) ?? true;
+    packIn.delete(WORLD);
+    this.#packIn = new Set([...packIn.keys()].filter(c => packIn.get(c)));
+    for ( const c of this.#defaultPackIn() ) if ( packIn.get(c) !== false ) this.#packIn.add(c);
+  }
+
+  /**
+   * World compendiums are the GM's own content, and other GMs don't have them: they are packed in by default.
+   * @returns {string[]}  Known once the adventure is scanned
+   */
+  #defaultPackIn() {
+    return [...this.#baseScan?.compendiumLinks.keys() ?? []].filter(collection => {
+      const pack = game.packs.get(collection);
+      return (pack?.metadata.packageType === "world") && canPackIn(pack);
+    });
+  }
+
+  /**
+   * Remember what the GM chose for the next export of this adventure.
+   * @param {import("../export.js").ExportOptions} options
+   */
+  async #remember({ id, title, version, author, url, description }) {
+    const defaults = new Set(this.#defaultPackIn());
+    const packIn = [...new Set([...defaults, ...this.#packIn])].map(c => [c, this.#packIn.has(c)])
+      .filter(([c, value]) => value !== defaults.has(c));
+    if ( !this.#packWorld ) packIn.push([WORLD, false]);
+    this.#saved = {
+      id, title, version, author, url, packIn,
+      description: description === descriptionOf(this.#baseSource) ? null : description,
+      files: [...this.#fileChoices], levels: [...this.#manualLevels], exclude: [...this.#exclude], time: Date.now()
+    };
+    await game.settings.set(MODULE_ID, SETTINGS.author, author);
+    await game.settings.set(MODULE_ID, SETTINGS.url, url);
+    await remember(this.adventure, this.#saved);
+  }
 
   /* -------------------------------------------- */
 
   /** Load and scan the adventure, then pack in linked entries and check its files. */
   async #load() {
     const times = [performance.now()];
+    const signal = this.#lifetime.signal;
     try {
       const { pack, id } = this.adventure;
       const source = this.adventure.source ?? await AdventureScan.load(pack, id);
       delete this.adventure.source;
+      signal.throwIfAborted();
       Object.assign(this.adventure, { name: source.name, img: source.img });
       times.push(performance.now());
 
       this.#baseSource = source;
-      this.#baseScan = new AdventureScan(source, { pack });
+      this.#baseScan = new AdventureScan(source, { pack, choices: this.#fileChoices });
       this.#setStage("scanning");
-      await this.#baseScan.collect((done, total) => this.#setProgress(done, total));
+      await this.#baseScan.collect((done, total) => this.#setProgress(done, total), { signal });
       times.push(performance.now());
       console.debug(`${MODULE_ID} | ${source.name}: loaded in ${Math.round(times[1] - times[0])} ms, scanned in `
         + `${Math.round(times[2] - times[1])} ms`);
 
-      // World compendiums are the GM's own content, and other GMs don't have them: pack them in by default.
-      for ( const collection of this.#baseScan.compendiumLinks.keys() ) {
-        const linked = game.packs.get(collection);
-        if ( (linked?.metadata.packageType === "world") && canPackIn(linked) ) this.#packIn.add(collection);
-      }
+      this.#restore(this.#saved); // Now the linked compendiums are known
       await this.#firstRender;
       this.#fillDescription(source);
     } catch(err) {
@@ -174,6 +240,7 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
    */
   async #rebuild() {
     const previous = this.scan;
+    const signal = this.#lifetime.signal;
     try {
       let scan = this.#baseScan;
       this.#packResult = null;
@@ -181,23 +248,25 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
         this.#setStage("packing");
         this.#packResult = await packInLinks(this.#baseSource, this.#packIn, {
           world: this.#packWorld,
+          exclude: this.#exclude,
           worldFolder: game.i18n.localize("NATM.PackIn.WorldFolder"),
+          signal,
           onProgress: (done, total) => this.#setProgress(done, total)
         });
-        scan = new AdventureScan(this.#packResult.source, { pack: this.adventure.pack });
+        scan = new AdventureScan(this.#packResult.source, {
+          pack: this.adventure.pack, links: this.#packResult.links, choices: this.#fileChoices
+        });
         this.#setStage("scanning");
-        await scan.collect((done, total) => this.#setProgress(done, total));
+        await scan.collect((done, total) => this.#setProgress(done, total), { signal });
       }
       if ( previous && (previous !== scan) ) scan.adopt(previous);
       this.scan = scan;
-      this.#levels = new Map([...scan.dependencies.values()].map(dep => {
-        const manual = this.#manualLevels.has(dep.id) && this.#levels.has(dep.id);
-        return [dep.id, manual ? this.#levels.get(dep.id) : autoLevel(scan, dep)];
-      }));
+      this.#levels = new Map([...scan.dependencies.values()]
+        .map(dep => [dep.id, this.#manualLevels.get(dep.id) ?? autoLevel(scan, dep)]));
 
       this.#setStage("checking");
       await this.render({ parts: ["header", "assets", "links", "footer"] });
-      await scan.check((done, total) => this.#setProgress(done, total));
+      await scan.check((done, total) => this.#setProgress(done, total), { signal });
       this.#setStage("ready");
     } catch(err) {
       this.#fail(err);
@@ -210,6 +279,7 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
 
   /** @param {Error} err */
   #fail(err) {
+    if ( this.#lifetime.signal.aborted ) return; // The window was closed in the meantime
     console.error(`${MODULE_ID} | Loading the adventure failed`, err);
     this.#error = err.message;
     this.#setStage("error");
@@ -267,17 +337,57 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
    */
   #fillDescription(source) {
     const field = this.form?.elements.description;
-    if ( !field || field.value ) return;
-    const text = (source.caption || source.description || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
-    field.value = text.length > 400 ? `${text.slice(0, 397)}…` : text;
+    if ( !field || field.value || (typeof this.#saved?.description === "string") ) return;
+    field.value = descriptionOf(source);
+  }
+
+  /* -------------------------------------------- */
+
+  /**
+   * Closing the window cancels a running export. The Escape key closes windows too, so ask first.
+   * @inheritDoc
+   */
+  async close(options = {}) {
+    if ( this.#exporting ) {
+      if ( this.#confirmingClose ) return this;
+      this.#confirmingClose = true;
+      const proceed = await DialogV2.confirm({
+        window: { title: "NATM.Export.CloseTitle", icon: "fa-solid fa-ban" },
+        content: `<p>${game.i18n.localize("NATM.Export.CloseConfirm")}</p>`,
+        rejectClose: false
+      }).finally(() => { this.#confirmingClose = false; });
+      if ( !proceed ) return this;
+      this.#abort?.abort(); // Null if the export finished in the meantime
+    }
+    return super.close(options);
   }
 
   /* -------------------------------------------- */
 
   /** @inheritDoc */
+  _onClose(options) {
+    super._onClose(options);
+    this.#lifetime.abort();
+  }
+
+  /** @inheritDoc */
   async _onFirstRender(context, options) {
     await super._onFirstRender(context, options);
+    this.element.addEventListener("invalid", event => this.#onInvalid(event), { capture: true });
     this.#resolveFirstRender();
+  }
+
+  /**
+   * The browser can't point to an invalid field in a hidden tab and then blocks the export without a word. Open the
+   * tab first.
+   * @param {Event} event
+   */
+  #onInvalid(event) {
+    const tab = event.target.closest?.(".tab[data-tab]");
+    if ( !tab || tab.classList.contains("active") ) return;
+    event.preventDefault();
+    this.changeTab(tab.dataset.tab, tab.dataset.group);
+    event.target.reportValidity();
   }
 
   /* -------------------------------------------- */
@@ -320,14 +430,18 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
 
   #prepareDetails(context) {
     const adventure = this.adventure;
+    const saved = this.#saved;
     context.values = {
-      id: adventure.name.slugify({ strict: true }) || "my-adventure",
-      title: adventure.name,
-      version: "1.0.0",
-      author: game.settings.get(MODULE_ID, SETTINGS.author) || game.user.name,
-      url: game.settings.get(MODULE_ID, SETTINGS.url),
-      description: ""
+      id: saved?.id ?? (adventure.name.slugify({ strict: true }) || "my-adventure"),
+      title: saved?.title ?? adventure.name,
+      version: saved ? nextVersion(saved.version) : "1.0.0",
+      author: saved?.author ?? (game.settings.get(MODULE_ID, SETTINGS.author) || game.user.name),
+      url: saved?.url ?? game.settings.get(MODULE_ID, SETTINGS.url),
+      description: saved ? (saved.description ?? (this.#baseSource ? descriptionOf(this.#baseSource) : "")) : ""
     };
+    context.remembered = saved ? game.i18n.format("NATM.Details.Remembered", {
+      version: saved.version, date: new Date(saved.time).toLocaleDateString(game.i18n.lang)
+    }) : "";
     return context;
   }
 
@@ -382,10 +496,13 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
         : game.i18n.localize("NATM.Assets.WildcardUnknown");
       bytes = null;
     }
-    const own = (entry.kind === "module") && (entry.packageId === this.#moduleId);
+    else if ( entry.companions.length ) {
+      note = game.i18n.format("NATM.Assets.Companions", { count: entry.companions.length });
+    }
+    const own = (entry.kind === "module") && (entry.packageId === this.#moduleId) && !isRemote(entry.key);
     return {
       index: entry.index,
-      key: entry.key,
+      key: displayPath(entry.key),
       include: entry.include || own,
       disabled: own,
       status,
@@ -461,7 +578,7 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
     // World documents the adventure links to but doesn't contain
     const missing = [...this.#baseScan?.issues.values() ?? []].filter(i => i.type === "missingDocument").length;
     const worldStat = this.#packResult?.stats.get(WORLD);
-    if ( missing || worldStat?.packed ) {
+    if ( missing || worldStat?.entries.length ) {
       let note = "";
       if ( worldStat ) {
         note = game.i18n.format("NATM.PackIn.Packed", { count: worldStat.packed });
@@ -475,6 +592,7 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
         checked: this.#packWorld,
         disabled: busy,
         note,
+        entries: this.#prepareEntries(worldStat),
         sort: -1
       });
     }
@@ -500,12 +618,26 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
         title: pack?.title ?? collection,
         owner,
         linked: game.i18n.format("NATM.PackIn.Linked", { count: ids.size }),
-        checked: this.#packIn.has(collection),
+        checked: packable && this.#packIn.has(collection),
         disabled: busy || !packable,
         note,
+        entries: this.#prepareEntries(stat),
         sort: order[packageType] ?? 3
       };
     })).sort((a, b) => (a.sort - b.sort) || a.title.localeCompare(b.title, game.i18n.lang));
+  }
+
+  /* -------------------------------------------- */
+
+  /**
+   * The packed-in entries of one source, for the list below it.
+   * @param {import("../link-pack.js").PackInStats} [stat]
+   * @returns {{key: string, name: string, type: string, checked: boolean}[]}
+   */
+  #prepareEntries(stat) {
+    return (stat?.entries ?? []).map(e => ({
+      key: e.key, name: e.name, type: game.i18n.localize(`DOCUMENT.${e.type}`), checked: !e.excluded
+    })).sort((a, b) => a.type.localeCompare(b.type, game.i18n.lang) || a.name.localeCompare(b.name, game.i18n.lang));
   }
 
   /* -------------------------------------------- */
@@ -527,17 +659,22 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
     if ( this.#exporting ) return; // The tabs are inert while exporting; this is a safety net
     if ( name.startsWith("include.") && this.scan ) {
       const entry = this.scan.entries[Number(name.slice(8))];
-      if ( entry ) entry.include = target.checked;
+      if ( entry ) this.#choose(entry, target.checked);
       this.render({ parts: ["header"] });
       if ( entry?.kind === "module" ) this.#syncAssetDependencies([entry.packageId]);
     }
-    else if ( name.startsWith("packIn.") ) {
+    else if ( name.startsWith("packIn.") || name.startsWith("entry.") ) {
       if ( !["ready", "error"].includes(this.#stage) || !this.#baseScan ) {
         target.checked = !target.checked; // Busy: the checkboxes are disabled again on the next render
         return;
       }
       const collection = name.slice(7);
-      if ( collection === WORLD ) this.#packWorld = target.checked;
+      if ( name.startsWith("entry.") ) {
+        const key = name.slice(6);
+        if ( target.checked ) this.#exclude.delete(key);
+        else this.#exclude.add(key);
+      }
+      else if ( collection === WORLD ) this.#packWorld = target.checked;
       else if ( target.checked ) this.#packIn.add(collection);
       else this.#packIn.delete(collection);
       this.#rebuild();
@@ -545,8 +682,19 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
     else if ( name.startsWith("level.") ) {
       const id = name.slice(6);
       this.#levels.set(id, target.value);
-      this.#manualLevels.add(id);
+      this.#manualLevels.set(id, target.value);
     }
+  }
+
+  /**
+   * Copy a file, or don't.
+   * @param {import("../scan.js").AssetEntry} entry
+   * @param {boolean} include
+   */
+  #choose(entry, include) {
+    entry.include = include;
+    if ( include === ASSET_KINDS[entry.kind].copy ) this.#fileChoices.delete(entry.key);
+    else this.#fileChoices.set(entry.key, include);
   }
 
   /* -------------------------------------------- */
@@ -582,7 +730,7 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
     const include = value === "true";
     for ( const entry of this.scan?.entries ?? [] ) {
       if ( entry.kind !== kind ) continue;
-      entry.include = include;
+      this.#choose(entry, include);
       const box = this.form.elements[`include.${entry.index}`];
       if ( box && !box.disabled ) box.checked = include;
     }
@@ -590,6 +738,30 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
     if ( kind === "module" ) {
       this.#syncAssetDependencies(this.scan.entries.filter(e => e.kind === "module").map(e => e.packageId));
     }
+  }
+
+  /* -------------------------------------------- */
+
+  /**
+   * Forget the choices of the last export in this window. The next export then replaces them.
+   * @this {PackerApp}
+   */
+  static async #onReset() {
+    if ( this.#exporting || !this.#checked ) return;
+    this.#restore(null);
+    this.scan = null;
+    this.#stage = "packing"; // Not ready anymore: nothing can be clicked while the window is rendered
+    try {
+      await this.render({ parts: ["details"] });
+      this.#fillDescription(this.#baseSource);
+      this.#baseScan = new AdventureScan(this.#baseSource, { pack: this.adventure.pack, choices: this.#fileChoices });
+      await this.#baseScan.collect(null, { signal: this.#lifetime.signal });
+      this.#restore(null); // Now the linked compendiums are known
+    } catch(err) {
+      this.#fail(err);
+      return;
+    }
+    await this.#rebuild();
   }
 
   /* -------------------------------------------- */
@@ -695,8 +867,12 @@ export default class PackerApp extends HandlebarsApplicationMixin(ApplicationV2)
       this.#setExporting(false);
     }
 
-    await game.settings.set(MODULE_ID, SETTINGS.author, options.author);
-    await game.settings.set(MODULE_ID, SETTINGS.url, options.url);
+    try {
+      await this.#remember(options);
+      if ( this.rendered ) await this.render({ parts: ["details"] });
+    } catch(err) {
+      console.error(`${MODULE_ID} | The choices for this export could not be saved`, err);
+    }
     await showResult(result, options);
   }
 }
@@ -713,13 +889,23 @@ const STATUS_ICONS = {
 };
 
 /**
- * Required for modules the adventure takes assets or compendium content from, recommended for modules that only
+ * The description of the module, taken from the adventure.
+ * @param {object} source  Adventure source
+ * @returns {string}
+ */
+function descriptionOf(source) {
+  const text = (source.caption || source.description || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  return text.length > 400 ? `${text.slice(0, 397)}…` : text;
+}
+
+/**
+ * Required for modules the adventure takes assets, compendium content or document types from, recommended for modules that only
  * left flags on its documents.
  * @param {{reasons: Set<string>}} dep
  * @returns {"requires"|"recommends"}
  */
 function defaultLevel(dep) {
-  return (dep.reasons.has("assets") || dep.reasons.has("compendium")) ? "requires" : "recommends";
+  return ["assets", "compendium", "types"].some(r => dep.reasons.has(r)) ? "requires" : "recommends";
 }
 
 /**
@@ -788,6 +974,10 @@ async function showResult(result, options) {
     content += `<p>${game.i18n.format("NATM.Result.Failures", { count: result.failures.length })}</p>`;
     content += `<ul class="natm-failures">${result.failures
       .map(f => `<li><code>${esc(f.src)}</code> <span>${esc(f.error)}</span></li>`).join("")}</ul>`;
+  }
+  if ( result.required.length ) {
+    const modules = result.required.map(id => esc(game.modules.get(id)?.title ?? id)).join(", ");
+    content += `<p>${game.i18n.format("NATM.Result.Required", { modules })}</p>`;
   }
   content += `<p class="hint">${game.i18n.localize("NATM.Result.Install")}</p>`;
   await DialogV2.prompt({

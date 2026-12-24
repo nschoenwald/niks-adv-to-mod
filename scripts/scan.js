@@ -1,80 +1,13 @@
-import { ASSET_KINDS, CONCURRENCY, CORE_DIRS, LINK_TYPES, MODULE_ID, PROVENANCE_KEYS, SKIP_KEYS } from "./constants.js";
+import { ASSET_KINDS, CONCURRENCY, CORE_DIRS, MODULE_ID } from "./constants.js";
+import {
+  encodePath, findFonts, findLinks, findPaths, findReferences, isRemote, mapStrings, mediaExtension, normalizePath,
+  referenceType, replaceLinks, replacePaths, visitStrings
+} from "./parser.js";
+import { concatBytes } from "./zip.js";
 
 /* -------------------------------------------- */
-/*  Path detection                              */
+/*  Paths                                       */
 /* -------------------------------------------- */
-
-let patterns;
-
-/**
- * Regular expressions for file paths with a media extension. Built on first use from core's extension lists, so new
- * formats Foundry accepts are found too.
- * @returns {{whole: RegExp, embedded: RegExp}}
- */
-function getPatterns() {
-  if ( patterns ) return patterns;
-  const exts = new Set(["pdf"]);
-  for ( const list of ["IMAGE_FILE_EXTENSIONS", "AUDIO_FILE_EXTENSIONS", "VIDEO_FILE_EXTENSIONS", "FONT_FILE_EXTENSIONS",
-    "TEXTURE_FILE_EXTENSIONS", "GRAPHICS_FILE_EXTENSIONS"] ) {
-    for ( const ext of Object.keys(CONST[list] ?? {}) ) exts.add(ext.toLowerCase());
-  }
-  const ext = [...exts].sort((a, b) => b.length - a.length).join("|");
-  patterns = {
-    // A string that is nothing but a path (file path fields, flags). Group 1: path, group 2: query or hash.
-    whole: new RegExp(`^(?!data:)([^\\s"'<>|][^\\n\\r"'<>|]*?\\.(?:${ext}))([?#][^\\s"'<>]*)?$`, "i"),
-    // A path inside quotes or url(…): HTML attributes, inline styles, macro code. Group 2: path.
-    embedded: new RegExp(
-      `(["'\`(])((?!data:)[^\\s"'\`()<>][^"'\`()<>\\n\\r]*?\\.(?:${ext}))([?#][^"'\`()<>\\s]*)?(?=["'\`)])`, "gi")
-  };
-  return patterns;
-}
-
-/**
- * Find file paths in a string.
- * @param {string} str
- * @returns {{start: number, raw: string}[]}  Position and text of each path (without query or hash)
- */
-export function findPaths(str) {
-  if ( str.length < 5 ) return [];
-  const { whole, embedded } = getPatterns();
-  const match = whole.exec(str);
-  if ( match ) return [{ start: 0, raw: match[1] }];
-  if ( !/["'`(]/.test(str) ) return [];
-  const found = [];
-  for ( const m of str.matchAll(embedded) ) {
-    const raw = m[2];
-    if ( raw.includes("${") || raw.includes("\\") ) continue; // Template literals and escaped code
-    found.push({ start: m.index + m[1].length, raw });
-  }
-  return found;
-}
-
-/**
- * Turn a path as written in a document into a lookup key: decoded, without the leading slash or route prefix.
- * Same-origin URLs become relative paths. Other URLs stay absolute.
- * @param {string} raw
- * @returns {string|null}  The key, or null for things that cannot be copied (blob:, file:, "..")
- */
-export function normalizePath(raw) {
-  let path = raw.trim();
-  if ( /%[0-9a-f]{2}/i.test(path) ) {
-    try { path = decodeURI(path); } catch { /* keep as written */ }
-  }
-  const origin = window.location.origin;
-  let absolute = path.startsWith("/");
-  if ( path.startsWith(`${origin}/`) ) {
-    path = path.slice(origin.length);
-    absolute = true;
-  }
-  if ( path.startsWith("//") ) path = `${window.location.protocol}${path}`;
-  if ( /^https?:\/\//i.test(path) ) return path;
-  if ( /^[a-z][a-z0-9+.-]*:/i.test(path) ) return null;
-  path = path.replace(/^(\.\/)+/, "").replace(/^\/+/, "");
-  const prefix = globalThis.ROUTE_PREFIX;
-  if ( absolute && prefix && path.startsWith(`${prefix}/`) ) path = path.slice(prefix.length + 1);
-  if ( !path || path.split("/").includes("..") ) return null;
-  return path;
-}
 
 /**
  * Where a path points to.
@@ -84,10 +17,18 @@ export function normalizePath(raw) {
 export function classifyPath(key) {
   if ( /^https?:\/\//i.test(key) ) {
     let host = "";
-    try { host = new URL(key).hostname; } catch { return { kind: "external", host }; }
+    let path;
+    try { ({ hostname: host, pathname: path } = new URL(key)); } catch { return { kind: "external", host }; }
+    if ( host === "assets.forge-vtt.com" ) {
+      // The GM's own files are at `/<user id>/…`. Those of installed packages, bought ones too, are in the Bazaar:
+      // `/bazaar/modules/<id>/…`, `/bazaar/systems/<id>/…`, `/bazaar/core/…`
+      const [first, type, packageId] = path.split("/").filter(Boolean);
+      if ( first !== "bazaar" ) return { kind: "storage", host };
+      const kind = { modules: "module", systems: "system", core: "core" }[type] ?? "external";
+      return ["module", "system"].includes(kind) ? { kind, host, packageId } : { kind, host };
+    }
     const FilePicker = foundry.applications.apps.FilePicker.implementation;
-    const own = (host === "assets.forge-vtt.com") || !!FilePicker.matchS3URL?.(key);
-    return { kind: own ? "storage" : "external", host };
+    return { kind: FilePicker.matchS3URL?.(key) ? "storage" : "external", host };
   }
   const [first, second] = key.split("/");
   if ( CORE_DIRS.has(first) ) return { kind: "core" };
@@ -98,22 +39,34 @@ export function classifyPath(key) {
 }
 
 /**
- * The path of a copied asset inside the new module's `assets/` folder, before collisions are resolved.
+ * The path of a copied file inside the new module's `assets/` folder, before collisions are resolved.
  * World files lose their `worlds/<world>/` prefix, remote files go to `remote/<host>/`.
- * @param {object} entry  An asset entry
+ * @param {string} key              Normalized path or URL of the file, or a wildcard pattern
+ * @param {object} [options]
+ * @param {boolean} [options.wildcard]  Keep the special characters of a token image pattern in the file name
  * @returns {string}
  */
-export function destFor(entry) {
-  let dest;
-  if ( entry.kind === "world" ) dest = entry.key.split("/").slice(2).join("/");
-  else if ( (entry.kind === "storage") || (entry.kind === "external") ) {
-    let path = new URL(entry.key).pathname;
+export function destFor(key, { wildcard = false } = {}) {
+  let parts;
+  if ( isRemote(key) ) {
+    const url = new URL(key);
+    let path = url.pathname;
     try { path = decodeURIComponent(path); } catch { /* keep encoded */ }
-    dest = `remote/${entry.host}${path}`;
+    // image.php?file=map.webp: Foundry needs the media extension at the end of the file name
+    if ( !wildcard && !mediaExtension(path) ) path += mediaExtension(key);
+    parts = ["remote", url.hostname, ...path.split(/[/\\]/)];
   }
-  else dest = entry.key;
-  // Characters Windows does not allow in file names. "*" stays: it is the wildcard of a token image pattern.
-  return dest.replace(/[:"<>|]/g, "_");
+  else {
+    parts = key.split("/");
+    if ( parts[0] === "worlds" ) parts = parts.slice(2);
+  }
+  parts = parts.filter(p => p && (p !== ".") && (p !== ".."));
+  // Characters Windows doesn't allow in file names, and those with a special meaning in URLs. Neither does Windows
+  // allow a dot or space at the end.
+  return parts.map((part, i) => {
+    const pattern = wildcard && (i === parts.length - 1);
+    return part.replace(pattern ? /[:"<>|#%\x00-\x1f]/g : /[:"<>|#%*?\x00-\x1f]/g, "_").replace(/[. ]+$/, "_");
+  }).join("/");
 }
 
 /**
@@ -122,18 +75,31 @@ export function destFor(entry) {
  * @returns {string}
  */
 export function toUrl(key) {
-  if ( /^https?:\/\//i.test(key) ) return key;
-  return foundry.utils.getRoute(key.split("/").map(encodeURIComponent).join("/"));
+  return isRemote(key) ? key : foundry.utils.getRoute(encodePath(key));
 }
 
 /**
- * The file name of a path or URL, decoded.
+ * A normalized path for display: web addresses are decoded.
  * @param {string} key
  * @returns {string}
  */
-export function baseName(key) {
-  const name = /^https?:\/\//i.test(key) ? new URL(key).pathname.split("/").pop() : key.split("/").pop();
-  try { return decodeURIComponent(name); } catch { return name; }
+export function displayPath(key) {
+  if ( !isRemote(key) ) return key;
+  try { return decodeURI(key); } catch { return key; }
+}
+
+/**
+ * Lets the browser breathe during long loops: waits a tick whenever 30 ms have passed since the last one.
+ * @returns {function(): Promise<boolean>}  Resolves to true if it waited
+ */
+export function createPauser() {
+  let last = performance.now();
+  return async () => {
+    if ( performance.now() - last <= 30 ) return false;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    last = performance.now();
+    return true;
+  };
 }
 
 /**
@@ -150,15 +116,143 @@ export async function runPool(items, limit, task) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
+/** Most files a model or sprite sheet can bring along, and how much of one is read to find them. */
+const MAX_COMPANIONS = 500;
+const MAX_READ = 128 * (1024 ** 2);
+const MAX_READ_OBJ = 256 * 1024; // The material file is named at the beginning, geometry follows
+
+/**
+ * Read a file as far as needed to find the names of other files in it.
+ * @param {string} key  Normalized path
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<Uint8Array>}
+ */
+async function readForReferences(key, signal) {
+  const response = await fetch(toUrl(key), { signal });
+  if ( !response.ok ) return new Uint8Array();
+  const type = referenceType(key);
+  let limit = type === "obj" ? MAX_READ_OBJ : MAX_READ;
+  const reader = response.body.getReader();
+  const chunks = [];
+  for ( let size = 0; size < limit; ) {
+    const { done, value } = await reader.read();
+    if ( done ) return chunks.length ? concatBytes(chunks) : new Uint8Array();
+    chunks.push(value);
+    size += value.length;
+    if ( (type === "glb") && (limit === MAX_READ) && (size >= 20) ) {
+      // The JSON part comes first and says how long it is
+      const start = concatBytes(chunks);
+      limit = Math.min(20 + new DataView(start.buffer, start.byteOffset).getUint32(12, true), MAX_READ - 1);
+    }
+  }
+  reader.cancel().catch(() => {});
+  return concatBytes(chunks);
+}
+
 /* -------------------------------------------- */
-/*  References                                  */
+/*  Facts                                       */
 /* -------------------------------------------- */
 
-const UUID_LINK = /@UUID\[([^\]]+)\]/g;
-const LEGACY_LINK = new RegExp(`@(${LINK_TYPES.join("|")}|Compendium)\\[([^\\]]+)\\]`, "g");
-const WHOLE_UUID = new RegExp(
-  `^(?:Compendium\\.[^.\\s]+\\.[^.\\s]+\\.\\S+|(?:${LINK_TYPES.join("|")})\\.[a-zA-Z0-9]{16}(?:\\.\\S+)?)$`);
-const ID = /^[a-zA-Z0-9]{16}$/;
+/**
+ * @typedef {object} DocumentFacts
+ * What one document of an adventure uses, whatever adventure it is in.
+ * @property {Map<string, {count: number, wildcard: boolean}>} paths  Normalized file paths
+ * @property {Map<string, import("./parser.js").Link>} links          Linked documents, by UUID
+ * @property {Set<string>} fonts        Font families it names
+ * @property {Set<string>} flags        Modules that stored flags on it
+ * @property {Set<string>} types        Modules that provide its document type, or that of a document in it
+ * @property {string|null} coreVersion  Newest core version in its `_stats`
+ * @property {string|null} systemVersion
+ */
+
+/** Facts are read once per document data object, which is never changed afterwards. */
+const factsCache = new WeakMap();
+
+const newer = (a, b) => (a && (!b || foundry.utils.isNewerVersion(a, b))) ? a : b;
+
+/**
+ * Read a document's data: files, links, modules and versions.
+ * @param {object} data
+ * @param {string} documentName
+ * @returns {DocumentFacts}
+ */
+export function factsOf(data, documentName) {
+  let facts = factsCache.get(data);
+  if ( facts ) return facts;
+  facts = { paths: new Map(), links: new Map(), fonts: new Set(), flags: new Set(), types: new Set(), coreVersion: null,
+    systemVersion: null };
+  visitStrings(data, (str, { key, trace }) => {
+    for ( const { key: path, wildcard } of findPaths(str, key) ) {
+      const entry = facts.paths.get(path);
+      if ( entry ) entry.count++;
+      else facts.paths.set(path, { count: 1, wildcard });
+    }
+    for ( const family of findFonts(str, key) ) facts.fonts.add(family);
+    for ( const link of findLinks(str, trace) ) facts.links.set(link.uuid, link);
+  });
+  if ( documentName === "Scene" ) addSceneLinks(data, facts.links);
+  addMeta(data, facts);
+  factsCache.set(data, facts);
+  return facts;
+}
+
+/**
+ * Scene fields that store a bare document id.
+ * @param {object} scene  Scene source
+ * @param {Map<string, import("./parser.js").Link>} links
+ */
+function addSceneLinks(scene, links) {
+  const add = (type, id) => {
+    if ( id ) links.set(`${type}.${id}`, { collection: null, type, id, uuid: `${type}.${id}` });
+  };
+  add("JournalEntry", scene.journal);
+  add("Playlist", scene.playlist);
+  for ( const token of scene.tokens ?? [] ) add("Actor", token.actorId);
+  for ( const note of scene.notes ?? [] ) add("JournalEntry", note.entryId);
+}
+
+/**
+ * Module flags, document types provided by modules (`<module>.<type>`), and the newest `_stats` versions.
+ * @param {any} value
+ * @param {DocumentFacts} facts
+ */
+function addMeta(value, facts) {
+  if ( Array.isArray(value) ) {
+    for ( const v of value ) addMeta(v, facts);
+    return;
+  }
+  if ( !value || (typeof value !== "object") ) return;
+  const { _id, type, flags, _stats: stats } = value;
+  if ( flags && (typeof flags === "object") && !Array.isArray(flags) ) {
+    for ( const scope of Object.keys(flags) ) if ( game.modules.has(scope) ) facts.flags.add(scope);
+  }
+  if ( _id && (typeof type === "string") ) {
+    const provider = /^([\w-]+)\.[\w.-]+$/.exec(type)?.[1];
+    if ( provider && (provider !== game.system.id) ) facts.types.add(provider);
+  }
+  if ( stats && (typeof stats === "object") ) {
+    facts.coreVersion = newer(stats.coreVersion, facts.coreVersion);
+    if ( stats.systemId === game.system.id ) facts.systemVersion = newer(stats.systemVersion, facts.systemVersion);
+  }
+  for ( const [k, v] of Object.entries(value) ) {
+    if ( (k !== "_stats") && v && (typeof v === "object") ) addMeta(v, facts);
+  }
+}
+
+/**
+ * The adventure's own fields and each document in it.
+ * @param {object} source  Adventure source
+ * @returns {{documentName: string, data: object}[]}
+ */
+export function documentsOf(source) {
+  const fields = CONFIG.Adventure.documentClass.contentFields;
+  const documents = [{ documentName: "Adventure",
+    data: Object.fromEntries(Object.entries(source).filter(([k]) => !(k in fields))) }];
+  for ( const [field, cls] of Object.entries(fields) ) {
+    for ( const data of source[field] ?? [] ) documents.push({ documentName: cls.documentName, data });
+  }
+  return documents;
+}
 
 /* -------------------------------------------- */
 /*  Scan                                        */
@@ -171,11 +265,14 @@ const ID = /^[a-zA-Z0-9]{16}$/;
  * @property {string} kind          A key of ASSET_KINDS
  * @property {string} [host]        Host name of a URL
  * @property {string} [packageId]   Module, system or world folder the file lives in
- * @property {boolean} wildcard     A token image pattern such as `tokens/goblin/*.webp`
+ * @property {boolean} wildcard     A token image pattern such as `tokens/goblin/*.webp` or `tokens/goblin/*`
  * @property {boolean} include      Copy it into the module
  * @property {string} status        pending, ok, missing, unchecked
  * @property {number|null} size     Bytes, if the server said
  * @property {string[]|null} files  The files a wildcard matched
+ * @property {string[]} companions  Files it loads itself (3D models, sprite sheets). Copied with it
+ * @property {Map<string, {ref: string, path: string}[]>} references  The names of those files as written, by the file
+ *   they are written in
  * @property {number} count         How often it is used
  * @property {Set<string>} docs     Labels of the documents using it
  */
@@ -189,10 +286,16 @@ export default class AdventureScan {
    * @param {object} source          Adventure source data (raw, as stored)
    * @param {object} [options]
    * @param {string} [options.pack]  The compendium the adventure is stored in
+   * @param {Map<string, string>} [options.links]  Links to change on export, from packInLinks: `<collection>.<id>` →
+   *   UUID of the document in the adventure
+   * @param {Map<string, boolean>} [options.choices]  Files to copy or not, by normalized path. Others get the default
+   *   of their kind
    */
-  constructor(source, { pack = null } = {}) {
+  constructor(source, { pack = null, links = new Map(), choices = new Map() } = {}) {
     this.source = source;
+    this.choices = choices;
     this.pack = pack;
+    this.links = links;
     this.contentFields = CONFIG.Adventure.documentClass.contentFields;
 
     /** @type {Record<string, Set<string>>} Ids of the documents in the adventure, by document type. */
@@ -212,6 +315,8 @@ export default class AdventureScan {
     /** @type {Map<string, Set<string>>} Ids of the compendium entries the adventure links to, by compendium. */
     this.compendiumLinks = new Map();
     this.systemVersion = null;
+    /** @type {Map<string, {editor: boolean, fonts: object[]}>} Fonts it uses that Foundry and the system don't have. */
+    this.fonts = new Map();
   }
 
   /* -------------------------------------------- */
@@ -250,186 +355,169 @@ export default class AdventureScan {
   /* -------------------------------------------- */
 
   /**
-   * The adventure itself and each document in it, with a label for the report.
-   * @returns {Generator<{label: string, documentName: string, data: object}>}
-   */
-  *#documents() {
-    const top = { ...this.source };
-    for ( const field of Object.keys(this.contentFields) ) delete top[field];
-    yield { label: `${game.i18n.localize("DOCUMENT.Adventure")}: ${this.source.name}`, documentName: "Adventure",
-      data: top };
-    for ( const [field, cls] of Object.entries(this.contentFields) ) {
-      const type = game.i18n.localize(cls.metadata.label);
-      for ( const data of this.source[field] ?? [] ) {
-        yield { label: `${type}: ${data.name ?? data._id}`, documentName: cls.documentName, data };
-      }
-    }
-  }
-
-  /* -------------------------------------------- */
-
-  /**
    * Scan the adventure. Pauses every few milliseconds so the window stays responsive on large adventures.
    * @param {function(number, number): void} [onProgress]  Documents scanned, total
+   * @param {object} [options]
+   * @param {AbortSignal} [options.signal]
    */
-  async collect(onProgress) {
-    const documents = [...this.#documents()];
-    let pause = performance.now();
-    for ( const [i, { label, documentName, data }] of documents.entries() ) {
-      this.#context = label;
-      this.#visit(data, null);
-      this.#visitMeta(data);
-      if ( documentName === "Scene" ) this.#checkSceneLinks(data);
-      if ( performance.now() - pause > 30 ) {
-        onProgress?.(i + 1, documents.length);
-        await new Promise(resolve => setTimeout(resolve, 0));
-        pause = performance.now();
-      }
+  async collect(onProgress, { signal } = {}) {
+    const documents = documentsOf(this.source);
+    const labels = { Adventure: game.i18n.localize("DOCUMENT.Adventure") };
+    for ( const cls of Object.values(this.contentFields) ) {
+      labels[cls.documentName] = game.i18n.localize(cls.metadata.label);
     }
+    const pause = createPauser();
+    for ( const [i, { documentName, data }] of documents.entries() ) {
+      this.#context = `${labels[documentName]}: ${data.name ?? data._id}`;
+      signal?.throwIfAborted();
+      this.#add(factsOf(data, documentName));
+      if ( await pause() ) onProgress?.(i + 1, documents.length);
+    }
+    this.#addFonts(documents);
     for ( const entry of this.assets.values() ) {
       if ( entry.kind === "module" ) this.#addDependency(entry.packageId, "assets");
     }
     onProgress?.(documents.length, documents.length);
   }
 
-  /* -------------------------------------------- */
-
-  /**
-   * Walk a value and look at every string in it.
-   * @param {any} value
-   * @param {string|null} key  The property the value is stored under
-   */
-  #visit(value, key) {
-    if ( typeof value === "string" ) {
-      if ( !SKIP_KEYS.has(key) ) for ( const { raw } of findPaths(value) ) this.#addAsset(raw);
-      this.#scanReferences(value);
-    }
-    else if ( Array.isArray(value) ) {
-      for ( const v of value ) this.#visit(v, key);
-    }
-    else if ( value && (typeof value === "object") ) {
-      for ( const [k, v] of Object.entries(value) ) {
-        if ( !PROVENANCE_KEYS.has(k) ) this.#visit(v, k);
-      }
-    }
+  /** @param {DocumentFacts} facts */
+  #add(facts) {
+    for ( const [path, { count, wildcard }] of facts.paths ) this.#addAsset(path, count, wildcard);
+    for ( const link of facts.links.values() ) this.#addLink(link);
+    for ( const id of facts.flags ) this.#addDependency(id, "flags");
+    for ( const id of facts.types ) this.#addDependency(id, "types");
+    this.coreVersion = newer(facts.coreVersion, this.coreVersion);
+    this.systemVersion = newer(facts.systemVersion, this.systemVersion);
   }
 
   /* -------------------------------------------- */
 
   /**
-   * Collect module flags and the newest `_stats` versions.
-   * @param {any} value
+   * Fonts from Foundry's font settings, or added by modules, that the documents use. Their files are listed and copied
+   * like all others.
+   * @param {{documentName: string, data: object}[]} documents
    */
-  #visitMeta(value) {
-    if ( Array.isArray(value) ) {
-      for ( const v of value ) this.#visitMeta(v);
-      return;
-    }
-    if ( !value || (typeof value !== "object") ) return;
-    const { flags, _stats: stats } = value;
-    if ( flags && (typeof flags === "object") && !Array.isArray(flags) ) {
-      for ( const scope of Object.keys(flags) ) {
-        if ( (scope !== MODULE_ID) && game.modules.has(scope) ) this.#addDependency(scope, "flags");
+  #addFonts(documents) {
+    const defined = new Map(); // By lower-case name, as CSS compares
+    const custom = game.settings.get("core", "fonts");
+    for ( const definitions of [CONFIG.fontDefinitions, custom] ) {
+      for ( const [family, { editor = true, fonts = [] }] of Object.entries(definitions ?? {}) ) {
+        const own = fonts.map(font => ({ ...font, urls: (font.urls ?? []).filter(url => {
+          const key = normalizePath(url);
+          // A font of the GM's own can be in a "fonts" folder too: the file check finds out whose it is
+          return key && ((definitions === custom) || !["core", "system"].includes(classifyPath(key).kind));
+        }) })).filter(font => font.urls.length);
+        if ( !own.length ) continue;
+        const key = family.toLowerCase();
+        if ( !defined.has(key) ) defined.set(key, { family, editor, fonts: [] });
+        defined.get(key).fonts.push(...own);
       }
     }
-    if ( stats && (typeof stats === "object") ) {
-      const newer = (a, b) => (a && (!b || foundry.utils.isNewerVersion(a, b))) ? a : b;
-      this.coreVersion = newer(stats.coreVersion, this.coreVersion);
-      if ( stats.systemId === game.system.id ) this.systemVersion = newer(stats.systemVersion, this.systemVersion);
+    if ( !defined.size ) return;
+    const used = new Set(documents.flatMap(({ documentName, data }) => [...factsOf(data, documentName).fonts]));
+    for ( const name of new Set([...used].map(n => n.toLowerCase())) ) {
+      if ( !defined.has(name) ) continue;
+      const { family, editor, fonts } = defined.get(name);
+      this.fonts.set(family, { editor, fonts });
+      this.#context = game.i18n.format("NATM.Assets.Font", { family });
+      for ( const url of fonts.flatMap(f => f.urls) ) this.#addAsset(normalizePath(url), 1, false);
     }
-    for ( const [k, v] of Object.entries(value) ) {
-      if ( (k !== "_stats") && v && (typeof v === "object") ) this.#visitMeta(v);
+  }
+
+  /**
+   * The font definitions for the new module.
+   * @param {Map<string, string>} map  Normalized path → new path
+   * @returns {Record<string, {editor: boolean, fonts: object[]}>}  Without files that only this server has
+   */
+  exportFonts(map) {
+    const out = {};
+    for ( const [family, { editor, fonts }] of this.fonts ) {
+      const faces = fonts.map(font => ({ ...font, urls: font.urls.map(url => {
+        const key = normalizePath(url);
+        if ( map.has(key) ) return encodePath(map.get(key));
+        return ["world", "data"].includes(this.assets.get(key)?.kind) ? null : url;
+      }).filter(Boolean) })).filter(font => font.urls.length);
+      if ( faces.length ) out[family] = { editor, fonts: faces };
     }
+    return out;
   }
 
   /* -------------------------------------------- */
 
-  /** @param {string} raw */
-  #addAsset(raw) {
-    const key = normalizePath(raw);
-    if ( !key ) return;
+  /**
+   * Whether a file is copied: what the GM chose, or the default.
+   * @param {string} key
+   * @param {string} kind
+   * @returns {boolean}
+   */
+  #included(key, kind) {
+    const { copy, copyable } = ASSET_KINDS[kind];
+    return copyable ? (this.choices.get(key) ?? copy) : copy;
+  }
+
+  /**
+   * @param {string} key  Normalized path
+   * @param {number} count
+   * @param {boolean} wildcard
+   */
+  #addAsset(key, count, wildcard) {
     let entry = this.assets.get(key);
     if ( !entry ) {
       const { kind, host, packageId } = classifyPath(key);
       entry = {
-        index: this.assets.size, key, kind, host, packageId,
-        wildcard: key.includes("*"),
-        include: ASSET_KINDS[kind].copy,
+        index: this.assets.size, key, kind, host, packageId, wildcard,
+        include: this.#included(key, kind),
         status: "pending",
         size: null,
         files: null,
+        companions: [],
+        references: new Map(),
         count: 0,
         docs: new Set()
       };
       this.assets.set(key, entry);
     }
-    entry.count++;
+    entry.count += count;
     entry.docs.add(this.#context);
   }
 
   /* -------------------------------------------- */
 
-  /** @param {string} str */
-  #scanReferences(str) {
-    if ( str.length < 22 ) return; // "Actor." + 16 characters
-    if ( WHOLE_UUID.test(str) ) this.#addReference(str);
-    if ( !str.includes("@") ) return;
-    for ( const m of str.matchAll(UUID_LINK) ) this.#addReference(m[1]);
-    for ( const [, type, target] of str.matchAll(LEGACY_LINK) ) {
-      if ( type === "Compendium" ) this.#addReference(`Compendium.${target}`);
-      else if ( ID.test(target) ) this.#addReference(`${type}.${target}`);
-    }
-  }
-
-  /* -------------------------------------------- */
-
-  /** @param {string} uuid */
-  #addReference(uuid) {
-    uuid = uuid.trim();
-    if ( !uuid || uuid.startsWith(".") ) return; // Relative links stay inside their document
-    const parts = uuid.split(".");
-    if ( parts[0] === "Compendium" ) {
-      const collection = `${parts[1]}.${parts[2]}`;
-      // Compendium.<package>.<pack>.<Type>.<id>…, or the old form without the type
-      const id = ID.test(parts[4] ?? "") ? parts[4] : parts[3];
-      if ( ID.test(id ?? "") ) {
-        if ( !this.compendiumLinks.has(collection) ) this.compendiumLinks.set(collection, new Set());
-        this.compendiumLinks.get(collection).add(id);
-      }
-      if ( collection === this.pack ) return this.#addIssue("sourcePack", uuid);
-      const pack = game.packs.get(collection);
-      if ( !pack ) {
-        this.#addIssue("unknownPack", uuid);
-        if ( game.modules.has(parts[1]) ) this.#addDependency(parts[1], "compendium");
-        return;
-      }
-      const { packageType, packageName } = pack.metadata;
-      if ( packageType === "world" ) this.#addIssue("worldPack", uuid);
-      else if ( packageType === "module" ) this.#addDependency(packageName, "compendium");
+  /** @param {import("./parser.js").Link} link */
+  #addLink({ collection, type, id, uuid }) {
+    if ( !collection ) {
+      const ids = this.contentIds[type];
+      if ( ids && !ids.has(id) ) this.#addIssue("missingDocument", uuid);
       return;
     }
-    const [type, id] = parts;
-    const ids = this.contentIds[type];
-    if ( ids && ID.test(id) && !ids.has(id) ) this.#addIssue("missingDocument", `${type}.${id}`);
+    // Changed on export: to the document in the adventure, or to the adventure in the new module
+    if ( this.links.has(`${collection}.${id}`) || this.#isSelf(collection, id) ) return;
+    if ( !this.compendiumLinks.has(collection) ) this.compendiumLinks.set(collection, new Set());
+    this.compendiumLinks.get(collection).add(id);
+    if ( collection === this.pack ) return this.#addIssue("sourcePack", uuid);
+    const pack = game.packs.get(collection);
+    if ( !pack ) {
+      this.#addIssue("unknownPack", uuid);
+      const packageId = collection.split(".")[0];
+      if ( game.modules.has(packageId) ) this.#addDependency(packageId, "compendium");
+      return;
+    }
+    const { packageType, packageName } = pack.metadata;
+    if ( packageType === "world" ) this.#addIssue("worldPack", uuid);
+    else if ( packageType === "module" ) this.#addDependency(packageName, "compendium");
   }
 
   /* -------------------------------------------- */
 
   /**
-   * Scene fields that store a bare document id.
-   * @param {object} scene  Scene source
+   * Is this the adventure itself, in the compendium it is stored in?
+   * @param {string|null} collection
+   * @param {string} id
+   * @returns {boolean}
    */
-  #checkSceneLinks(scene) {
-    const check = (type, id) => {
-      if ( id && !this.contentIds[type]?.has(id) ) this.#addIssue("missingDocument", `${type}.${id}`);
-    };
-    check("JournalEntry", scene.journal);
-    check("Playlist", scene.playlist);
-    for ( const token of scene.tokens ?? [] ) check("Actor", token.actorId);
-    for ( const note of scene.notes ?? [] ) check("JournalEntry", note.entryId);
+  #isSelf(collection, id) {
+    return !!collection && (collection === this.pack) && (id === this.source._id);
   }
-
-  /* -------------------------------------------- */
 
   /**
    * @param {string} type  missingDocument, sourcePack, worldPack, unknownPack
@@ -451,7 +539,7 @@ export default class AdventureScan {
 
   /**
    * @param {string} id      Module id
-   * @param {string} reason  assets, compendium, flags
+   * @param {string} reason  assets, compendium, types, flags
    */
   #addDependency(id, reason) {
     if ( !id || (id === MODULE_ID) ) return;
@@ -471,12 +559,15 @@ export default class AdventureScan {
   /**
    * Check which files exist, read their sizes and expand wildcards.
    * @param {function(number, number): void} [onProgress]
+   * @param {object} [options]
+   * @param {AbortSignal} [options.signal]  Stops the check; it then rejects with an AbortError
    */
-  async check(onProgress) {
+  async check(onProgress, { signal } = {}) {
     const entries = this.entries.filter(e => e.status === "pending");
     let done = 0;
     await runPool(entries, CONCURRENCY, async entry => {
-      await this.#checkEntry(entry);
+      signal?.throwIfAborted();
+      await this.#checkEntry(entry, signal);
       onProgress?.(++done, entries.length);
     });
   }
@@ -491,16 +582,22 @@ export default class AdventureScan {
       const old = previous.assets.get(entry.key);
       if ( !old ) continue;
       entry.include = old.include;
+      entry.kind = old.kind; // "core" may have turned out to be user data
       if ( old.status === "pending" ) continue;
-      Object.assign(entry, { status: old.status, size: old.size, files: old.files, error: old.error });
+      Object.assign(entry, { status: old.status, size: old.size, files: old.files, companions: old.companions,
+        references: old.references, error: old.error });
     }
   }
 
   /* -------------------------------------------- */
 
-  /** @param {AssetEntry} entry */
-  async #checkEntry(entry) {
-    const remote = (entry.kind === "storage") || (entry.kind === "external");
+  /**
+   * @param {AssetEntry} entry
+   * @param {AbortSignal} [signal]
+   */
+  async #checkEntry(entry, signal) {
+    const remote = isRemote(entry.key);
+    if ( (entry.kind === "core") && !remote && !(await this.#checkCore(entry)) ) return;
     try {
       if ( entry.wildcard ) {
         entry.files = await this.#browseWildcard(entry);
@@ -512,18 +609,130 @@ export default class AdventureScan {
         entry.status = "unchecked";
         return;
       }
-      const response = await fetch(toUrl(entry.key), { method: "HEAD" });
-      entry.status = response.ok ? "ok" : "missing";
-      const size = Number(response.headers.get("content-length"));
-      if ( response.ok && size ) entry.size = size;
+      Object.assign(entry, await this.#head(entry.key, signal));
+      if ( (entry.status !== "missing") && !["core", "system"].includes(entry.kind) && referenceType(entry.key) ) {
+        await this.#findCompanions(entry, signal);
+      }
     } catch(err) {
-      // Remote servers often refuse HEAD requests from another origin. The download may still work.
+      signal?.throwIfAborted();
       entry.status = remote ? "unchecked" : "missing";
       entry.error = err.message;
     }
   }
 
+  /**
+   * @param {string} key
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<{status: string, size: number|null}>}
+   */
+  async #head(key, signal) {
+    const response = await fetch(toUrl(key), { method: "HEAD", signal });
+    if ( response.ok ) return { status: "ok", size: Number(response.headers.get("content-length")) || null };
+    // Storages may refuse to be asked (403, 405…) and still allow the download. Only believe "not found".
+    return { status: (isRemote(key) && ![404, 410].includes(response.status)) ? "unchecked" : "missing", size: null };
+  }
+
+  /**
+   * Find the files that a 3D model or sprite sheet loads itself, and the ones those load. Only files from the same place:
+   * a model must not bring along files of another module.
+   * @param {AssetEntry} entry  Gets `companions` and `references`; its size includes them
+   * @param {AbortSignal} [signal]
+   */
+  async #findCompanions(entry, signal) {
+    const place = key => {
+      const { kind, host, packageId } = classifyPath(key);
+      return [kind, host, packageId].join("|");
+    };
+    const seen = new Set([entry.key]);
+    const queue = [entry.key];
+    const companions = [];
+    const references = new Map();
+    while ( queue.length ) {
+      const key = queue.shift();
+      const bytes = await readForReferences(key, signal).catch(() => new Uint8Array());
+      signal?.throwIfAborted();
+      const found = findReferences(bytes, key);
+      if ( found.length ) references.set(key, found);
+      for ( const { path } of found ) {
+        if ( seen.has(path) || (place(path) !== place(entry.key)) || (companions.length >= MAX_COMPANIONS) ) continue;
+        seen.add(path);
+        const { status, size } = await this.#head(path, signal);
+        if ( status === "missing" ) continue;
+        companions.push(path);
+        if ( size ) entry.size = (entry.size ?? 0) + size;
+        if ( referenceType(path) ) queue.push(path);
+      }
+    }
+    Object.assign(entry, { companions, references });
+  }
+
   /* -------------------------------------------- */
+
+  /**
+   * Foundry's own folders (`icons/`, `sounds/`…) can exist in the user data folder too, and the server looks in both.
+   * Files that Foundry doesn't have are the GM's own: treat them as user data.
+   * @param {AssetEntry} entry
+   * @returns {Promise<boolean>}  The entry is user data now and still has to be checked
+   */
+  async #checkCore(entry) {
+    const folder = entry.key.split("/").slice(0, -1).join("/");
+    const files = await this.#publicFiles(folder);
+    // If even the top folder can't be listed, this host doesn't show Foundry's files: assume they are Foundry's.
+    const known = files || (await this.#publicFiles(entry.key.split("/")[0]));
+    let own = false;
+    if ( known && entry.wildcard ) {
+      const matches = path => this.#browse(path, entry.key).catch(() => []);
+      own = !files || (!(await matches("public")).length && ((await matches("data")).length > 0));
+    }
+    else if ( known && !files?.has(entry.key.toLowerCase()) ) {
+      own = await fetch(toUrl(entry.key), { method: "HEAD" }).then(r => r.ok, () => false);
+      if ( !own ) {
+        entry.status = "missing";
+        return false;
+      }
+    }
+    if ( own ) {
+      entry.kind = "data";
+      entry.include = this.#included(entry.key, "data");
+      return true;
+    }
+    entry.status = "ok";
+    return false;
+  }
+
+  /** @type {Map<string, Promise<Set<string>|null>>} */
+  #publicFolders = new Map();
+
+  /**
+   * The files in a folder of Foundry itself.
+   * @param {string} folder
+   * @returns {Promise<Set<string>|null>}  Lower-case paths, or null if Foundry has no such folder
+   */
+  #publicFiles(folder) {
+    if ( !this.#publicFolders.has(folder) ) {
+      const files = this.#browse("public", folder, { wildcard: false })
+        .then(paths => new Set(paths.map(p => p.toLowerCase())), () => null);
+      this.#publicFolders.set(folder, files);
+    }
+    return this.#publicFolders.get(folder);
+  }
+
+  /* -------------------------------------------- */
+
+  /**
+   * List files through the server.
+   * @param {string} source
+   * @param {string} target     A folder, or a wildcard pattern
+   * @param {object} [options]
+   * @returns {Promise<string[]>}  Normalized paths
+   */
+  async #browse(source, target, options = {}) {
+    const FilePicker = foundry.applications.apps.FilePicker.implementation;
+    // The server decodes the target
+    const result = await FilePicker.browse(source, target.includes("%") ? encodePath(target) : target,
+      { wildcard: true, ...options });
+    return (result?.files ?? []).map(f => normalizePath(f)).filter(Boolean);
+  }
 
   /**
    * The files a token image wildcard matches.
@@ -531,21 +740,15 @@ export default class AdventureScan {
    * @returns {Promise<string[]|null>}  Normalized paths, or null if the storage cannot be searched
    */
   async #browseWildcard(entry) {
-    const FilePicker = foundry.applications.apps.FilePicker.implementation;
-    let source = "data";
-    let target = entry.key;
-    const options = { wildcard: true };
-    if ( entry.kind === "core" ) source = "public";
-    else if ( entry.kind === "storage" ) {
-      const match = FilePicker.matchS3URL(entry.key);
+    if ( entry.kind === "external" ) return null;
+    let files;
+    if ( isRemote(entry.key) ) {
+      const match = foundry.applications.apps.FilePicker.implementation.matchS3URL?.(entry.key);
       if ( !match ) return null;
-      source = "s3";
-      target = decodeURIComponent(match.groups.key);
-      options.bucket = match.groups.bucket;
+      files = await this.#browse("s3", decodeURIComponent(match.groups.key), { bucket: match.groups.bucket });
     }
-    else if ( entry.kind === "external" ) return null;
-    const result = await FilePicker.browse(source, target, options);
-    return (result?.files ?? []).map(f => normalizePath(f)).filter(Boolean);
+    else files = await this.#browse("data", entry.key);
+    return files.filter(f => mediaExtension(f)); // `tokens/goblin/*` also matches text files
   }
 
   /* -------------------------------------------- */
@@ -553,36 +756,32 @@ export default class AdventureScan {
   /* -------------------------------------------- */
 
   /**
-   * A copy of the adventure source with paths replaced.
+   * A copy of the adventure source with paths and packed-in links replaced.
    * @param {Map<string, string>} map  Normalized path → new path
-   * @returns {object}
+   * @param {object} [options]
+   * @param {string|null} [options.self]  UUID of the adventure in the new module, for links to the adventure itself
+   * @returns {Promise<object>}
    */
-  rewrite(map) {
-    const replace = str => {
-      const found = findPaths(str);
-      if ( !found.length ) return str;
-      let out = "";
-      let last = 0;
-      for ( const { start, raw } of found ) {
-        const key = normalizePath(raw);
-        const next = key && map.get(key);
-        if ( !next ) continue;
-        // Keep the encoding the text used: HTML usually has %20, file path fields usually plain spaces.
-        out += str.slice(last, start) + (/%[0-9a-f]{2}/i.test(raw) ? encodeURI(next) : next);
-        last = start + raw.length;
-      }
-      return out + str.slice(last);
+  async rewrite(map, { self = null } = {}) {
+    const resolve = ({ collection, id }) => {
+      if ( this.#isSelf(collection, id) ) return self;
+      return (collection && this.links.get(`${collection}.${id}`)) || null;
     };
-    const transform = (value, key) => {
-      if ( typeof value === "string" ) return SKIP_KEYS.has(key) ? value : replace(value);
-      if ( Array.isArray(value) ) return value.map(v => transform(v, key));
-      if ( value && (typeof value === "object") ) {
-        const out = {};
-        for ( const [k, v] of Object.entries(value) ) out[k] = PROVENANCE_KEYS.has(k) ? foundry.utils.deepClone(v) : transform(v, k);
-        return out;
+    const change = this.links.size || (this.pack && self);
+    const replace = (str, key) => replacePaths(change ? replaceLinks(str, resolve) : str, key, map);
+    const pause = createPauser();
+    const out = {};
+    for ( const [field, value] of Object.entries(this.source) ) {
+      if ( !(field in this.contentFields) ) {
+        Object.assign(out, mapStrings({ [field]: value }, replace));
+        continue;
       }
-      return value;
-    };
-    return transform(this.source, null);
+      out[field] = [];
+      for ( const data of value ?? [] ) {
+        out[field].push(mapStrings(data, replace));
+        await pause();
+      }
+    }
+    return out;
   }
 }

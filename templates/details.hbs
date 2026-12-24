@@ -1,5 +1,11 @@
 <section class="tab {{tab.cssClass}}" data-group="sheet" data-tab="details">
   <p class="hint natm-intro">{{localize "NATM.Details.Intro"}}</p>
+  {{#if remembered}}
+  <div class="natm-remembered">
+    <p class="hint"><i class="fa-solid fa-clock-rotate-left" inert></i> {{remembered}}</p>
+    <button type="button" data-action="reset">{{localize "NATM.Details.Reset"}}</button>
+  </div>
+  {{/if}}
   <div class="form-group">
     <label>{{localize "NATM.Details.Id.Label"}}</label>
     <div class="form-fields">

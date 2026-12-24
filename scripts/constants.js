@@ -2,7 +2,8 @@ export const MODULE_ID = "niks-adv-to-mod";
 
 export const SETTINGS = {
   author: "author",
-  url: "url"
+  url: "url",
+  exports: "exports"
 };
 
 /**

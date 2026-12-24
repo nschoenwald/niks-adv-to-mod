@@ -1,6 +1,7 @@
 import { CONCURRENCY, MODULE_ID } from "./constants.js";
-import { baseName, destFor, runPool, toUrl } from "./scan.js";
-import ZipWriter from "./zip.js";
+import { isRemote, moveReference, replaceReferences } from "./parser.js";
+import { destFor, runPool, toUrl } from "./scan.js";
+import ZipWriter, { SourceError, concatBytes } from "./zip.js";
 
 /**
  * @typedef {object} ExportOptions
@@ -18,6 +19,7 @@ import ZipWriter from "./zip.js";
  * @property {number} files       Asset files written
  * @property {number} bytes       Asset bytes written
  * @property {{src: string, error: string}[]} failures  Files that could not be downloaded; their paths stay unchanged
+ * @property {string[]} required  Modules listed as required after all, because copying their files failed
  * @property {boolean} streamed   Written straight to disk (true) or downloaded at the end
  */
 
@@ -26,37 +28,107 @@ const encoder = new TextEncoder();
 /* -------------------------------------------- */
 
 /**
- * Decide which files go where.
+ * @typedef {object} PlannedFile
+ * @property {string} src   Normalized path or URL
+ * @property {string} path  Path in the new module
+ * @property {Map<string, string>} [names]  Names of other files to change in it: as written → new
+ */
+
+/**
+ * Decide which files go where, before anything is downloaded.
+ * Every source folder gets a folder of its own in the module. So two files never end up at the same path, and a token
+ * wildcard never matches files that came from another folder.
  * @param {AdventureScan} scan
  * @param {string} moduleId
- * @returns {{plan: {entry: object, target: string, files: {src: string, path: string}[]}[], map: Map<string, string>}}
+ * @returns {{plan: {entry: object, target: string, files: PlannedFile[]}[], files: PlannedFile[],
+ *   map: Map<string, string>}}  What happens to each asset, every file once, and the new path of each asset
  */
 export function planAssets(scan, moduleId) {
+  /** @type {Map<string, string>} Folder in the module (lower case, as macOS and Windows compare) → source folder */
+  const owners = new Map();
+  /** @type {Map<string, string>} Source folder → folder in the module */
+  const folders = new Map();
+  /** @type {Map<string, PlannedFile>} */
+  const files = new Map();
   const used = new Set();
+
+  const split = path => {
+    const i = path.lastIndexOf("/");
+    return [path.slice(0, Math.max(i, 0)), path.slice(i + 1)];
+  };
+  const folderFor = (from, folder) => {
+    if ( folders.has(from) ) return folders.get(from);
+    let candidate = folder;
+    for ( let n = 1; owners.has(candidate.toLowerCase()); n++ ) {
+      candidate = folder === "assets" ? `assets/files-${n}` : `${folder}-${n}`;
+    }
+    owners.set(candidate.toLowerCase(), from);
+    folders.set(from, candidate);
+    return candidate;
+  };
+  const sourceFolder = key => split(isRemote(key) ? key.replace(/\?.*$/, "") : key)[0];
+
+  /** Files already in the new module's own folder (packing a module's adventure again) keep their path. */
+  const isOwn = entry => (entry.kind === "module") && (entry.packageId === moduleId) && !isRemote(entry.key);
+  const ownPath = key => key.split("/").slice(2).join("/");
+
+  const add = (src, own, wantedFolder = null) => {
+    if ( files.has(src) ) return files.get(src);
+    let path = ownPath(src);
+    if ( !own ) {
+      const [folder, name] = split(`assets/${destFor(src)}`);
+      path = uniquePath(`${folderFor(sourceFolder(src), wantedFolder ?? folder)}/${name}`, used);
+    }
+    used.add(path.toLowerCase());
+    const file = { src, path };
+    files.set(src, file);
+    return file;
+  };
+
+  const entries = scan.entries.filter(entry => (isOwn(entry) || entry.include) && (entry.status !== "missing")
+    && (!entry.wildcard || entry.files?.length));
+  // The module's own folders are fixed, so they are taken first.
+  for ( const entry of entries.filter(isOwn) ) {
+    const from = sourceFolder(entry.key);
+    folders.set(from, ownPath(from));
+    owners.set(ownPath(from).toLowerCase(), from);
+  }
+
   const plan = [];
   const map = new Map();
-  for ( const entry of scan.entries ) {
-    // Files already in the new module's own folder (packing a module's adventure again) keep their path.
-    const own = (entry.kind === "module") && (entry.packageId === moduleId);
-    if ( !own && !entry.include ) continue;
-    if ( entry.status === "missing" ) continue;
-    if ( entry.wildcard && !entry.files?.length ) continue;
-
-    let dest = own ? entry.key.split("/").slice(2).join("/") : `assets/${destFor(entry)}`;
-    if ( !entry.wildcard ) dest = uniquePath(dest, used);
-    const target = `modules/${moduleId}/${dest}`;
-    map.set(entry.key, target);
-
-    let files;
-    if ( entry.wildcard ) {
-      // The pattern keeps its file name part, so every match goes next to it under its own name.
-      const dir = dest.split("/").slice(0, -1).join("/");
-      files = entry.files.map(src => ({ src, path: `${dir}/${baseName(src)}` }));
+  // Then models and sprite sheets: the files they load have to stay in the same place next to them.
+  const rank = entry => isOwn(entry) ? 2 : (entry.companions.length ? 1 : 0);
+  for ( const entry of entries.sort((a, b) => rank(b) - rank(a)) ) {
+    const own = isOwn(entry);
+    const item = { entry, files: (entry.wildcard ? entry.files : [entry.key]).map(src => add(src, own)) };
+    let path = item.files[0].path;
+    const from = split(`assets/${destFor(entry.key)}`)[0];
+    for ( const src of entry.companions ) {
+      const folder = split(`assets/${destFor(src)}`)[0];
+      const below = (folder === from) || folder.startsWith(`${from}/`);
+      add(src, own, below ? split(path)[0] + folder.slice(from.length) : null);
     }
-    else files = [{ src: entry.key, path: dest }];
-    plan.push({ entry, target, files });
+    if ( entry.wildcard ) {
+      const pattern = own ? ownPath(entry.key) : destFor(entry.key, { wildcard: true });
+      path = `${split(path)[0]}/${split(pattern)[1]}`;
+    }
+    item.target = `modules/${moduleId}/${path}`;
+    map.set(entry.key, item.target);
+    plan.push(item);
   }
-  return { plan, map };
+
+  // Copied files can have a new name or folder. Models and sprite sheets that load them have to know.
+  for ( const { entry } of plan ) {
+    for ( const [key, references] of entry.references ) {
+      const file = files.get(key);
+      for ( const { ref, path } of file ? references : [] ) {
+        const target = files.get(path);
+        const name = target ? moveReference(ref, file.path, target.path) : null;
+        if ( name !== null ) (file.names ??= new Map()).set(ref, name);
+      }
+    }
+  }
+  return { plan, files: [...files.values()], map };
 }
 
 /**
@@ -68,26 +140,90 @@ export function planAssets(scan, moduleId) {
  */
 function uniquePath(path, used) {
   let candidate = path;
-  let n = 1;
-  while ( used.has(candidate.toLowerCase()) ) {
+  for ( let n = 1; used.has(candidate.toLowerCase()); n++ ) {
     candidate = path.replace(/(\.[^./]+)?$/, ext => `-${n}${ext}`);
-    n++;
   }
-  used.add(candidate.toLowerCase());
   return candidate;
 }
 
 /* -------------------------------------------- */
 
+/** Files up to this size are downloaded in parallel. Larger ones go to the ZIP while they are downloaded. */
+const STREAM_FROM = 8 * (1024 ** 2);
+
 /**
- * Download one file.
  * @param {string} src  Normalized path or URL
- * @returns {Promise<Uint8Array>}
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{reader: ReadableStreamDefaultReader<Uint8Array>, size: number|null}>}
  */
-async function download(src, signal) {
+async function openDownload(src, signal) {
   const response = await fetch(toUrl(src), { signal });
   if ( !response.ok ) throw new Error(`${response.status} ${response.statusText}`.trim());
-  return new Uint8Array(await response.arrayBuffer());
+  // With an encoding, Content-Length is the compressed size
+  const length = response.headers.get("content-encoding") ? null : response.headers.get("content-length");
+  return { reader: response.body.getReader(), size: length ? Number(length) : null };
+}
+
+/**
+ * Downloads files into a ZIP: small ones in parallel, large ones one at a time and in chunks. Writes never overlap.
+ * @param {ZipWriter} zip
+ * @param {AbortSignal} [signal]
+ * @returns {function(PlannedFile, string): Promise<number>}  Takes the file and its path in the ZIP, resolves to the
+ *   size. Rejects with a SourceError if the download failed; any other error is the target's (disk full…)
+ */
+function createDownloader(zip, signal) {
+  let queue = Promise.resolve();
+  let waiting = 0;
+  const locked = async task => {
+    waiting++;
+    const run = queue.then(() => {
+      signal?.throwIfAborted();
+      return task();
+    });
+    queue = run.catch(() => {});
+    try { return await run; } finally { waiting--; }
+  };
+
+  return async ({ src, names }, path) => {
+    let reader;
+    let size;
+    const chunks = [];
+    let bytes = 0;
+    let done = false;
+    try {
+      ({ reader, size } = await openDownload(src, signal));
+      while ( !done && (names || !zip.canStream || (bytes <= STREAM_FROM)) ) {
+        const result = await reader.read();
+        done = result.done;
+        if ( done ) break;
+        chunks.push(result.value);
+        bytes += result.value.length;
+      }
+    } catch(err) {
+      throw new SourceError(err.message, { cause: err });
+    }
+    if ( done ) {
+      let data = concatBytes(chunks);
+      if ( names ) data = replaceReferences(data, path, names);
+      await locked(() => zip.addFile(path, data));
+      return data.length;
+    }
+    // Another file is being written: a server may give up on a download that isn't read, so start it again in its turn.
+    const restart = waiting > 0;
+    if ( restart ) {
+      chunks.length = 0;
+      reader.cancel().catch(() => {});
+    }
+    return locked(() => zip.addStream(path, (async function*() {
+      if ( restart ) ({ reader } = await openDownload(src, signal));
+      while ( chunks.length ) yield chunks.shift();
+      for ( ;; ) {
+        const result = await reader.read();
+        if ( result.done ) return;
+        yield result.value;
+      }
+    })(), { size }));
+  };
 }
 
 /* -------------------------------------------- */
@@ -105,72 +241,79 @@ async function download(src, signal) {
 export async function exportModule(scan, options, sink, onProgress, { signal } = {}) {
   const zip = new ZipWriter(sink);
   const root = `${options.id}/`;
-  const { plan, map } = planAssets(scan, options.id);
+  const { plan, files: planned, map } = planAssets(scan, options.id);
 
   // Assets first: paths of files that fail to download stay as they were in the adventure.
-  const jobs = plan.flatMap(item => item.files.map(file => ({ item, file })));
-  const written = new Set();
   const failures = [];
+  const failed = new Set();
   let done = 0;
   let bytes = 0;
-  let files = 0;
-  let queue = Promise.resolve();
-  await runPool(jobs, CONCURRENCY, async ({ item, file }) => {
+  const download = createDownloader(zip, signal);
+  await runPool(planned, CONCURRENCY, async file => {
     signal?.throwIfAborted();
-    const path = file.path.toLowerCase();
-    if ( !written.has(path) ) {
-      written.add(path);
-      let data;
-      try {
-        data = await download(file.src, signal);
-      } catch(err) {
-        if ( signal?.aborted ) throw err;
-        failures.push({ src: file.src, error: err.message });
-        item.failed = (item.failed ?? 0) + 1;
-      }
-      if ( data ) {
-        // Downloads run in parallel, writes one at a time. Write errors (disk full…) end the export.
-        const write = queue.then(() => zip.addFile(root + file.path, data));
-        queue = write.catch(() => {});
-        await write;
-        bytes += data.length;
-        files++;
-      }
+    try {
+      const size = await download(file, root + file.path);
+      bytes += size; // Not `bytes += await …`: that would lose what other downloads added in the meantime
+    } catch(err) {
+      signal?.throwIfAborted();
+      if ( !(err instanceof SourceError) ) throw err; // The target failed (disk full…): end the export
+      failures.push({ src: file.src, error: err.message });
+      failed.add(file);
     }
-    onProgress?.(++done, jobs.length);
+    onProgress?.(++done, planned.length);
   });
   signal?.throwIfAborted();
-  for ( const item of plan ) {
-    if ( item.failed && !item.entry.wildcard ) map.delete(item.entry.key);
+
+  // An asset without any file in the ZIP keeps its path. If that leads into a module, the module is needed after all.
+  const levels = new Map(options.dependencies.map(d => [d.id, d.level]));
+  const required = new Set();
+  for ( const { entry, files } of plan ) {
+    if ( files.some(f => !failed.has(f)) ) continue;
+    map.delete(entry.key);
+    if ( (entry.kind !== "module") || (entry.packageId === options.id) ) continue;
+    if ( levels.get(entry.packageId) !== "requires" ) required.add(entry.packageId);
+    levels.set(entry.packageId, "requires");
   }
+  const dependencies = [...levels].map(([id, level]) => ({ id, level }));
 
   const packName = "adventure";
-  const adventure = scan.rewrite(map);
+  const adventure = await scan.rewrite(map, { self: `Compendium.${options.id}.${packName}.Adventure.${scan.source._id}` });
   adventure.folder = null;
   adventure._stats = { ...adventure._stats, compendiumSource: null, duplicateSource: null };
-  const manifest = buildManifest(scan, options, packName, adventure.img);
+  // A new folder for every export. If the module is extracted over an older version, Foundry would otherwise find the
+  // database it made from the old file and ignore the new one. The pack name stays, so links to the adventure do too.
+  const packPath = `packs/${packName}-${new Date().toISOString().slice(0, 19).replace(/\D/g, "")}`;
+  const manifest = buildManifest(scan, { ...options, dependencies }, { name: packName, path: packPath }, adventure.img);
+  const fonts = scan.exportFonts(map);
+  const hasFonts = Object.keys(fonts).length > 0;
+  if ( hasFonts ) manifest.esmodules = [FONTS_SCRIPT];
 
-  await zip.addFile(`${root}packs/${packName}.db`, encoder.encode(`${JSON.stringify(adventure)}\n`), { compress: true });
+  signal?.throwIfAborted();
+  if ( hasFonts ) {
+    await zip.addFile(root + FONTS_SCRIPT, encoder.encode(buildFontsScript(fonts)), { compress: true });
+  }
+  await zip.addFile(`${root}${packPath}.db`, encoder.encode(`${JSON.stringify(adventure)}\n`), { compress: true });
   await zip.addFile(`${root}module.json`, encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`), { compress: true });
   await zip.addFile(`${root}README.md`, encoder.encode(buildReadme(manifest, options)), { compress: true });
+  signal?.throwIfAborted();
   await zip.finish();
-  return { files, bytes, failures, streamed: sink.streamed };
+  return { files: planned.length - failed.size, bytes, failures, required: [...required], streamed: sink.streamed };
 }
 
 /* -------------------------------------------- */
 
 /**
  * The module.json of the new module.
- * The adventure is shipped as a NeDB file (`packs/<name>.db`, one JSON line). Foundry converts it to LevelDB the
+ * The adventure is shipped as a NeDB file (`packs/<folder>.db`, one JSON line). Foundry converts it to LevelDB the
  * first time the pack is opened (`ServerDocumentMixin._migrateNEDBToLevelDB`), so no database has to be built in the
  * browser.
  * @param {AdventureScan} scan
  * @param {ExportOptions} options
- * @param {string} packName
+ * @param {{name: string, path: string}} pack
  * @param {string} [cover]  The adventure image, already rewritten
  * @returns {object}
  */
-function buildManifest(scan, options, packName, cover) {
+function buildManifest(scan, options, pack, cover) {
   const requires = [];
   const recommends = [];
   for ( const { id, level } of options.dependencies ) {
@@ -198,9 +341,9 @@ function buildManifest(scan, options, packName, cover) {
       recommends
     },
     packs: [{
-      name: packName,
+      name: pack.name,
       label: options.title,
-      path: `packs/${packName}`,
+      path: pack.path,
       type: "Adventure",
       system: game.system.id,
       ownership: { PLAYER: "OBSERVER", ASSISTANT: "OWNER" }
@@ -210,8 +353,30 @@ function buildManifest(scan, options, packName, cover) {
     }
   };
   if ( options.url ) manifest.url = options.url;
-  if ( cover && !/^https?:/i.test(cover) ) manifest.media = [{ type: "cover", url: cover }];
+  if ( cover && !isRemote(cover) ) manifest.media = [{ type: "cover", url: cover }];
   return manifest;
+}
+
+/* -------------------------------------------- */
+
+const FONTS_SCRIPT = "scripts/fonts.js";
+
+/**
+ * The only code in the new module: Foundry learns about fonts from CONFIG, which a manifest can't change.
+ * @param {Record<string, {editor: boolean, fonts: object[]}>} fonts
+ * @returns {string}
+ */
+function buildFontsScript(fonts) {
+  return `// Fonts the adventure uses
+const fonts = ${JSON.stringify(fonts, null, 2)};
+
+Hooks.once("init", () => {
+  for ( const [family, definition] of Object.entries(fonts) ) {
+    const target = CONFIG.fontDefinitions[family] ??= { editor: definition.editor, fonts: [] };
+    target.fonts.push(...definition.fonts);
+  }
+});
+`;
 }
 
 /* -------------------------------------------- */
@@ -234,12 +399,17 @@ function buildReadme(manifest, options) {
     "2. Restart Foundry or return to Setup, launch your world, and enable the module in **Manage Modules**.",
     `3. Open the compendium **${manifest.packs[0].label}** and import the adventure.`,
     "",
+    `To update, delete the old \`${manifest.id}\` folder first, then follow the same steps. Importing the adventure again updates the documents it created.`,
+    "",
     "## Requirements", "",
     `- Foundry VTT ${manifest.compatibility.minimum} or newer`,
     `- Game system: ${game.system.title} (\`${system.id}\`) ${system.compatibility.minimum} or newer`
   );
   for ( const rel of manifest.relationships.requires ) {
     lines.push(`- Module: ${game.modules.get(rel.id)?.title ?? rel.id} (\`${rel.id}\`)`);
+  }
+  if ( manifest.esmodules ) {
+    lines.push("", "The module also brings the fonts of the adventure. Keep it enabled after the import, or they won't show.");
   }
   if ( manifest.relationships.recommends.length ) {
     lines.push("", "Recommended:", "");

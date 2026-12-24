@@ -14,6 +14,22 @@
         <span class="natm-tag">{{pack.owner}}</span>
         <span class="natm-size">{{pack.linked}}</span>
         {{#if pack.note}}<span class="hint natm-pack-note">{{pack.note}}</span>{{/if}}
+        {{#if pack.entries.length}}
+        <details class="natm-entries" data-sync="{{pack.collection}}">
+          <summary>{{localize "NATM.PackIn.Entries"}}</summary>
+          <ul>
+            {{#each pack.entries as |entry|}}
+            <li>
+              <label>
+                <input type="checkbox" name="entry.{{entry.key}}" {{checked entry.checked}} {{disabled pack.disabled}}>
+                <span>{{entry.name}}</span>
+                <span class="natm-tag">{{entry.type}}</span>
+              </label>
+            </li>
+            {{/each}}
+          </ul>
+        </details>
+        {{/if}}
       </li>
       {{/each}}
     </ul>

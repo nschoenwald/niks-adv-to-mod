@@ -10,6 +10,8 @@ Hooks.once("init", () => {
   game.settings.register(MODULE_ID, SETTINGS.author, { scope: "user", config: false, type: String, default: "" });
   game.settings.register(MODULE_ID, SETTINGS.url, { scope: "user", config: false, type: String, default: "" });
 
+  game.settings.register(MODULE_ID, SETTINGS.exports, { scope: "user", config: false, type: Object, default: {} });
+
   Hooks.on("getAdventureContextOptions", addContextOption);
   Hooks.on("getHeaderControlsAdventureImporterV2", addHeaderControl);
 

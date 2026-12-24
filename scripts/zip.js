@@ -1,6 +1,7 @@
 /* global CompressionStream, Response */
 /**
- * A small ZIP writer. Files are written one after another to a sink, so only the file being added is held in memory.
+ * A small ZIP writer. Files are written one after another to a sink. A file is added in one piece, or in chunks while
+ * it is still being downloaded, so that large files are never in memory as a whole.
  * Text files can be deflated with the browser's CompressionStream, media files are stored as they are (already
  * compressed). ZIP64 records are added when a file, an offset or the entry count passes the 32-bit / 16-bit limits.
  */
@@ -22,14 +23,21 @@ function cap32(value) {
   return value >= LIMIT32 ? MAX32 : value;
 }
 
+/** Chunks of a file are collected up to this size before they are written. */
+const WRITE_SIZE = 4 * (1024 ** 2);
+
+/** Reading the content of a file failed. What was written of it is removed again; the archive can go on without it. */
+export class SourceError extends Error {}
+
 let crcTable;
 
 /**
  * CRC-32 of a byte array.
  * @param {Uint8Array} data
+ * @param {number} [previous]  The CRC of the bytes before these, to go on from
  * @returns {number}
  */
-export function crc32(data) {
+export function crc32(data, previous = 0) {
   if ( !crcTable ) {
     crcTable = new Uint32Array(256);
     for ( let n = 0; n < 256; n++ ) {
@@ -38,7 +46,7 @@ export function crc32(data) {
       crcTable[n] = c >>> 0;
     }
   }
-  let crc = 0xFFFFFFFF;
+  let crc = (previous ^ 0xFFFFFFFF) >>> 0;
   for ( let i = 0; i < data.length; i++ ) crc = crcTable[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
   return (crc ^ 0xFFFFFFFF) >>> 0;
 }
@@ -80,8 +88,48 @@ function zip64Extra(values) {
 }
 
 /**
+ * Join byte arrays.
+ * @param {Uint8Array[]} chunks
+ * @returns {Uint8Array}
+ */
+export function concatBytes(chunks) {
+  if ( chunks.length === 1 ) return chunks[0];
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for ( const chunk of chunks ) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+}
+
+/**
+ * The header in front of a file.
+ * @param {{crc: number, method: number, size: number, csize: number, zip64: boolean, nameLength: number, time: number,
+ *   day: number}} entry
+ * @returns {Uint8Array}  Without the name and the ZIP64 field, which follow it
+ */
+function localHeader({ crc, method, size, csize, zip64, nameLength, time, day }) {
+  const header = new DataView(new ArrayBuffer(30));
+  header.setUint32(0, 0x04034b50, true);
+  header.setUint16(4, zip64 ? 45 : 20, true);
+  header.setUint16(6, UTF8_FLAG, true);
+  header.setUint16(8, method, true);
+  header.setUint16(10, time, true);
+  header.setUint16(12, day, true);
+  header.setUint32(14, crc, true);
+  header.setUint32(18, zip64 ? MAX32 : csize, true);
+  header.setUint32(22, zip64 ? MAX32 : size, true);
+  header.setUint16(26, nameLength, true);
+  header.setUint16(28, zip64 ? 20 : 0, true);
+  return new Uint8Array(header.buffer);
+}
+
+/**
  * @typedef {object} ZipSink
  * @property {function(Uint8Array): Promise<void>} write
+ * @property {function(number, Uint8Array): Promise<void>} [patch]  Overwrite bytes at a position
+ * @property {function(number): Promise<void>} [truncate]           Cut off everything from a position on
  * @property {function(): Promise<void>} close
  * @property {function(): Promise<void>} [abort]
  */
@@ -141,25 +189,73 @@ export default class ZipWriter {
     const extra = zip64 ? zip64Extra([size, csize]) : new Uint8Array(0);
     const { time, day } = this.#date;
 
-    const header = new DataView(new ArrayBuffer(30));
-    header.setUint32(0, 0x04034b50, true);
-    header.setUint16(4, zip64 ? 45 : 20, true);
-    header.setUint16(6, UTF8_FLAG, true);
-    header.setUint16(8, method, true);
-    header.setUint16(10, time, true);
-    header.setUint16(12, day, true);
-    header.setUint32(14, crc, true);
-    header.setUint32(18, zip64 ? MAX32 : csize, true);
-    header.setUint32(22, zip64 ? MAX32 : size, true);
-    header.setUint16(26, nameBytes.length, true);
-    header.setUint16(28, extra.length, true);
-
     const offset = this.offset;
-    await this.#write(new Uint8Array(header.buffer));
+    await this.#write(localHeader({ crc, method, size, csize, zip64, nameLength: nameBytes.length, time, day }));
     await this.#write(nameBytes);
     await this.#write(extra);
     await this.#write(payload);
     this.#entries.push({ nameBytes, crc, method, size, csize, offset });
+  }
+
+  /* -------------------------------------------- */
+
+  /** The sink can go back in the archive, which addStream needs. */
+  get canStream() {
+    return !!(this.sink.patch && this.sink.truncate);
+  }
+
+  /**
+   * Add a file in chunks, without compressing it. Its header is completed at the end, when size and CRC are known.
+   * @param {string} name
+   * @param {AsyncIterator<Uint8Array>} chunks
+   * @param {object} [options]
+   * @param {number|null} [options.size]  The size, if it is known: only files up to 4 GB can do without ZIP64 fields
+   * @returns {Promise<number>}  Bytes written
+   * @throws {SourceError}       Reading the chunks failed. The file isn't in the archive then
+   */
+  async addStream(name, chunks, { size: expected = null } = {}) {
+    const nameBytes = this.#encoder.encode(name);
+    const zip64 = (expected === null) || (expected >= LIMIT32);
+    const offset = this.offset;
+    const base = { method: 0, zip64, nameLength: nameBytes.length, ...this.#date };
+    await this.#write(localHeader({ ...base, crc: 0, size: 0, csize: 0 }));
+    await this.#write(nameBytes);
+    if ( zip64 ) await this.#write(zip64Extra([0, 0]));
+
+    let crc = 0;
+    let size = 0;
+    let pending = [];
+    let pendingSize = 0;
+    const flush = async () => {
+      if ( !pendingSize ) return;
+      const data = concatBytes(pending);
+      pending = [];
+      pendingSize = 0;
+      crc = crc32(data, crc);
+      size += data.length;
+      await this.#write(data);
+    };
+    for ( ;; ) {
+      let result;
+      try {
+        result = await chunks.next();
+        if ( !zip64 && ((size + pendingSize) >= LIMIT32) ) throw new Error("The file is larger than announced");
+      } catch(err) {
+        await this.sink.truncate(offset);
+        this.offset = offset;
+        throw new SourceError(err.message, { cause: err });
+      }
+      if ( result.done ) break;
+      pending.push(result.value);
+      pendingSize += result.value.length;
+      if ( pendingSize >= WRITE_SIZE ) await flush();
+    }
+    await flush();
+
+    await this.sink.patch(offset, localHeader({ ...base, crc, size, csize: size }));
+    if ( zip64 ) await this.sink.patch(offset + 30 + nameBytes.length, zip64Extra([size, size]));
+    this.#entries.push({ nameBytes, crc, method: 0, size, csize: size, offset });
+    return size;
   }
 
   /* -------------------------------------------- */
@@ -258,18 +354,39 @@ export async function openSink(filename) {
     }
     if ( handle ) {
       const stream = await handle.createWritable();
+      let length = 0;
       return {
         streamed: true,
-        write: bytes => stream.write(bytes),
+        write: async bytes => {
+          await stream.write(bytes);
+          length += bytes.length;
+        },
+        patch: async (position, data) => {
+          await stream.write({ type: "write", position, data });
+          await stream.seek(length);
+        },
+        truncate: async size => {
+          await stream.truncate(size);
+          await stream.seek(size);
+          length = size;
+        },
         close: () => stream.close(),
         abort: () => stream.abort()
       };
     }
   }
   let parts = [];
+  const partAt = position => {
+    let i = 0;
+    for ( let at = 0; (at < position) && (i < parts.length); i++ ) at += parts[i].length;
+    return i;
+  };
   return {
     streamed: false,
     write: async bytes => { parts.push(bytes); },
+    // Both only get positions where a part starts: ZipWriter writes headers as parts of their own
+    patch: async (position, bytes) => { parts[partAt(position)] = bytes; },
+    truncate: async size => { parts.length = partAt(size); },
     close: async () => {
       const blob = new Blob(parts, { type: "application/zip" });
       parts = [];
